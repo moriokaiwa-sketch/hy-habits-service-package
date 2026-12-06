@@ -1765,6 +1765,106 @@ input:checked + .slider:before {
   width: 100%;
 }
 
+/* KPI Month Switcher Bar */
+.kpi-month-nav {
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  border: 2px solid var(--text-color, #1a1a1a);
+  background-color: #fff;
+  margin-bottom: 1rem;
+  box-shadow: 2px 2px 0px rgba(0, 0, 0, 0.08);
+  transition: background-color 0.15s ease;
+}
+
+.kpi-month-nav.is-other-month {
+  background-color: #fffde7;
+}
+
+.kpi-month-nav-btn {
+  flex: 0 0 3rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono, monospace);
+  font-size: 0.95rem;
+  font-weight: 800;
+  color: var(--text-color, #1a1a1a);
+  background-color: #e0e6ed;
+  border: none;
+  cursor: pointer;
+  padding: 0.65rem 0;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.kpi-month-nav-btn:first-child {
+  border-right: 2px solid var(--text-color, #1a1a1a);
+}
+
+.kpi-month-nav-btn:last-child {
+  border-left: 2px solid var(--text-color, #1a1a1a);
+}
+
+.kpi-month-nav-btn:hover {
+  background-color: var(--text-color, #1a1a1a);
+  color: #fff;
+}
+
+.kpi-month-nav-btn:active {
+  opacity: 0.85;
+}
+
+.kpi-month-nav-center {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.45rem 0.5rem;
+  font-family: var(--font-mono, monospace);
+}
+
+.kpi-month-nav-label {
+  font-size: 1.05rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  color: var(--text-color, #1a1a1a);
+}
+
+.kpi-month-status-tag {
+  font-size: 0.62rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  background-color: #1a1a1a;
+  color: #fff;
+  padding: 0.14rem 0.4rem;
+  border-radius: 2px;
+  line-height: 1.1;
+}
+
+.kpi-month-today-btn {
+  font-family: var(--font-mono, monospace);
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #fff;
+  background-color: var(--header-bg, #008f51);
+  border: 1.5px solid var(--text-color, #1a1a1a);
+  padding: 0.18rem 0.5rem;
+  border-radius: 2px;
+  cursor: pointer;
+  line-height: 1.2;
+  box-shadow: 1px 1px 0px rgba(0, 0, 0, 0.2);
+}
+
+.kpi-month-today-btn:hover {
+  opacity: 0.9;
+}
+
+.kpi-month-today-btn:active {
+  transform: translateY(1px);
+}
+
 .kpi-board-container {
   background-color: var(--task-bg, #fdfdfd);
   border: 2px solid var(--text-color, #1a1a1a);

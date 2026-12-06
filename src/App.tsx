@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, Component, ErrorInfo, ReactNode } from 'react';
+import { useState, useEffect, useRef, useMemo, Component, ErrorInfo, ReactNode } from 'react';
 import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
 import SignatureCanvas from 'react-signature-canvas';
 import { db } from './firebase';
@@ -332,6 +332,106 @@ const sanitizeLoadedKpi = (kpi: any): MonthlyKpi => {
   return item;
 };
 
+const getCurrentYearMonth = (): string => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const shiftYearMonth = (ym: string, deltaMonths: number): string => {
+  const parts = ym.split('-');
+  const year = parseInt(parts[0], 10) || new Date().getFullYear();
+  const month = parseInt(parts[1], 10) || (new Date().getMonth() + 1);
+  const d = new Date(year, month - 1 + deltaMonths, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const formatYearMonthJP = (ym: string): string => {
+  const parts = ym.split('-');
+  if (parts.length !== 2) return ym;
+  return `${parseInt(parts[0], 10)}年${parseInt(parts[1], 10)}月`;
+};
+
+const resetKpiValues = (kpis: MonthlyKpi[]): MonthlyKpi[] => {
+  return kpis.map(kpi => ({
+    ...kpi,
+    currentValue: kpi.type === 'check' ? false : kpi.type === 'number' ? 0 : '',
+    ...(kpi.linkConfig ? { linkConfig: { ...kpi.linkConfig } } : {})
+  }));
+};
+
+const cleanKpiList = (kpis: MonthlyKpi[]): MonthlyKpi[] => {
+  return kpis.map(kpi => {
+    const obj: any = {
+      id: String(kpi.id),
+      title: String(kpi.title || ''),
+      type: kpi.type,
+      currentValue: kpi.currentValue
+    };
+    if (kpi.type === 'number' && typeof kpi.targetValue === 'number' && !Number.isNaN(kpi.targetValue)) {
+      obj.targetValue = kpi.targetValue;
+    }
+    if (kpi.linkConfig && kpi.linkConfig.enabled) {
+      const linkObj: any = {
+        enabled: true,
+        sourceType: kpi.linkConfig.sourceType
+      };
+      if (kpi.linkConfig.operator) linkObj.operator = kpi.linkConfig.operator;
+      if (kpi.linkConfig.threshold !== undefined && !Number.isNaN(Number(kpi.linkConfig.threshold))) {
+        linkObj.threshold = Number(kpi.linkConfig.threshold);
+      }
+      if (kpi.linkConfig.taskName) linkObj.taskName = String(kpi.linkConfig.taskName);
+      if (kpi.linkConfig.ratingThreshold !== undefined) {
+        linkObj.ratingThreshold = Number(kpi.linkConfig.ratingThreshold);
+      }
+      obj.linkConfig = linkObj;
+    }
+    return obj;
+  });
+};
+
+const migrateLegacyKpisToMonthlyMap = (legacyKpis: MonthlyKpi[]): Record<string, MonthlyKpi[]> => {
+  const currentYm = getCurrentYearMonth();
+  const prevYm = shiftYearMonth(currentYm, -1);
+  const sanitized = legacyKpis.map(sanitizeLoadedKpi);
+
+  // 手動入力の実績が1つでもあれば前月分として保存し、今月は項目構成のみ引き継いでリセット
+  const hasManualRecords = sanitized.some(kpi => {
+    if (kpi.linkConfig?.enabled) return false;
+    if (kpi.type === 'check') return kpi.currentValue === true;
+    if (kpi.type === 'number') return typeof kpi.currentValue === 'number' && kpi.currentValue > 0;
+    if (kpi.type === 'text') return typeof kpi.currentValue === 'string' && kpi.currentValue.trim().length > 0;
+    return false;
+  });
+
+  if (hasManualRecords) {
+    return {
+      [prevYm]: sanitized,
+      [currentYm]: resetKpiValues(sanitized)
+    };
+  }
+  return {
+    [currentYm]: sanitized
+  };
+};
+
+const getKpisForMonth = (byMonth: Record<string, MonthlyKpi[]>, targetMonth: string): MonthlyKpi[] => {
+  if (byMonth[targetMonth] && Array.isArray(byMonth[targetMonth])) {
+    return byMonth[targetMonth];
+  }
+  const existingMonths = Object.keys(byMonth)
+    .filter(m => Array.isArray(byMonth[m]) && byMonth[m].length > 0)
+    .sort();
+  if (existingMonths.length === 0) {
+    return defaultMonthlyKpis.map(sanitizeLoadedKpi);
+  }
+  // 対象月より前の最新月をテンプレート元にする（無ければ存在する最新月）
+  const prevMonths = existingMonths.filter(m => m < targetMonth);
+  const templateMonth = prevMonths.length > 0
+    ? prevMonths[prevMonths.length - 1]
+    : existingMonths[existingMonths.length - 1];
+  return resetKpiValues(byMonth[templateMonth]);
+};
+
 interface Habit {
   id: string;
   task: string;
@@ -581,20 +681,59 @@ function App() {
     return defaultCategories;
   });
 
-  const [monthlyKpis, setMonthlyKpis] = useState<MonthlyKpi[]>(() => {
-    const saved = localStorage.getItem('monthlyKpis');
-    if (saved) {
+  const [selectedKpiMonth, setSelectedKpiMonth] = useState<string>(() => getCurrentYearMonth());
+
+  const [monthlyKpisByMonth, setMonthlyKpisByMonth] = useState<Record<string, MonthlyKpi[]>>(() => {
+    const savedByMonth = localStorage.getItem('monthlyKpisByMonth');
+    if (savedByMonth) {
       try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed.map(sanitizeLoadedKpi);
+        const parsed = JSON.parse(savedByMonth);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
+          const sanitizedMap: Record<string, MonthlyKpi[]> = {};
+          Object.entries(parsed).forEach(([ym, list]) => {
+            if (Array.isArray(list)) {
+              sanitizedMap[ym] = list.map(sanitizeLoadedKpi);
+            }
+          });
+          if (Object.keys(sanitizedMap).length > 0) {
+            return sanitizedMap;
+          }
         }
       } catch (e) {
         console.error(e);
       }
     }
-    return defaultMonthlyKpis.map(sanitizeLoadedKpi);
+    const savedLegacy = localStorage.getItem('monthlyKpis');
+    if (savedLegacy) {
+      try {
+        const parsed = JSON.parse(savedLegacy);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return migrateLegacyKpisToMonthlyMap(parsed);
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    return {
+      [getCurrentYearMonth()]: defaultMonthlyKpis.map(sanitizeLoadedKpi)
+    };
   });
+
+  const monthlyKpis = useMemo(
+    () => getKpisForMonth(monthlyKpisByMonth, selectedKpiMonth),
+    [monthlyKpisByMonth, selectedKpiMonth]
+  );
+
+  const setMonthlyKpis = (updater: MonthlyKpi[] | ((prev: MonthlyKpi[]) => MonthlyKpi[])) => {
+    setMonthlyKpisByMonth(prevMap => {
+      const currentList = getKpisForMonth(prevMap, selectedKpiMonth);
+      const nextList = typeof updater === 'function' ? updater(currentList) : updater;
+      return {
+        ...prevMap,
+        [selectedKpiMonth]: nextList
+      };
+    });
+  };
 
   const [isKpiView, setIsKpiView] = useState(false);
   const [editingKpiId, setEditingKpiId] = useState<string | null>(null);
@@ -620,18 +759,47 @@ function App() {
   const [isEditingMasterTemplate, setIsEditingMasterTemplate] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'menu' | 'rewards'>('menu');
 
-  const lastSyncStr = useRef({ cards: '', templates: '', rewardImageUrls: '', archivedCycles: '', masterCardTemplate: '', monthlyKpis: '' });
+  const lastSyncStr = useRef({ cards: '', templates: '', rewardImageUrls: '', archivedCycles: '', masterCardTemplate: '', monthlyKpisByMonth: '' });
   const [isFirebaseLoaded, setIsFirebaseLoaded] = useState(false);
   const isFirestoreLoadedRef = useRef({
     cards: false,
     templates: false,
     masterCardTemplate: false,
-    monthlyKpis: false,
+    monthlyKpisByMonth: false,
     archivedCycles: false
   });
   const cardsDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestCardsRef = useRef<Record<string, any>>(cards);
   latestCardsRef.current = cards;
+  const kpisDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestKpisByMonthRef = useRef<Record<string, MonthlyKpi[]>>(monthlyKpisByMonth);
+  latestKpisByMonthRef.current = monthlyKpisByMonth;
+
+  // Direct Firestore Sync functions for monthlyKpisByMonth
+  const performKpisSync = async (kpisMapToSync: Record<string, MonthlyKpi[]>) => {
+    if (!db || !isFirestoreLoadedRef.current.monthlyKpisByMonth) return;
+    const cleanMap: Record<string, MonthlyKpi[]> = {};
+    Object.entries(kpisMapToSync).forEach(([ym, list]) => {
+      if (Array.isArray(list)) {
+        cleanMap[ym] = cleanKpiList(list);
+      }
+    });
+    const currentStr = JSON.stringify(cleanMap);
+    if (currentStr === lastSyncStr.current.monthlyKpisByMonth) return;
+    try {
+      const cleanPayload = JSON.parse(currentStr);
+      await updateDoc(doc(db!, 'appData', 'sharedState'), { monthlyKpisByMonth: cleanPayload }).catch(async (e) => {
+        if (e.code === 'not-found') {
+          await setDoc(doc(db!, 'appData', 'sharedState'), { monthlyKpisByMonth: cleanPayload });
+        } else {
+          throw e;
+        }
+      });
+      lastSyncStr.current.monthlyKpisByMonth = currentStr;
+    } catch (err) {
+      console.error("Firestore sync error for monthlyKpisByMonth:", err);
+    }
+  };
 
   // Direct Firestore Sync functions for cards
   const performCardsSync = async (cardsToSync: Record<string, any>) => {
@@ -684,6 +852,11 @@ function App() {
         clearTimeout(cardsDebounceTimer.current);
         cardsDebounceTimer.current = null;
         performCardsSync(latestCardsRef.current);
+      }
+      if (kpisDebounceTimer.current) {
+        clearTimeout(kpisDebounceTimer.current);
+        kpisDebounceTimer.current = null;
+        performKpisSync(latestKpisByMonthRef.current);
       }
     };
 
@@ -843,14 +1016,34 @@ function App() {
           setRewardImageUrls(data.rewardImageUrls);
         }
 
-        // 5. MONTHLY KPIS 同期 (月次目標)
-        if (data.monthlyKpis && Array.isArray(data.monthlyKpis)) {
-          const sanitizedKpis = data.monthlyKpis.map(sanitizeLoadedKpi);
-          const kpisStr = JSON.stringify(sanitizedKpis);
-          localStorage.setItem('monthlyKpis', kpisStr);
-          lastSyncStr.current.monthlyKpis = kpisStr;
-          isFirestoreLoadedRef.current.monthlyKpis = true;
-          setMonthlyKpis(sanitizedKpis);
+        // 5. MONTHLY KPIS BY MONTH 同期 (月別KPI)
+        if (data.monthlyKpisByMonth && typeof data.monthlyKpisByMonth === 'object' && !Array.isArray(data.monthlyKpisByMonth) && Object.keys(data.monthlyKpisByMonth).length > 0) {
+          const sanitizedMap: Record<string, MonthlyKpi[]> = {};
+          Object.entries(data.monthlyKpisByMonth).forEach(([ym, list]: [string, any]) => {
+            if (Array.isArray(list)) {
+              sanitizedMap[ym] = cleanKpiList(list.map(sanitizeLoadedKpi));
+            }
+          });
+          const mapStr = JSON.stringify(sanitizedMap);
+          localStorage.setItem('monthlyKpisByMonth', mapStr);
+          lastSyncStr.current.monthlyKpisByMonth = mapStr;
+          isFirestoreLoadedRef.current.monthlyKpisByMonth = true;
+          setMonthlyKpisByMonth(sanitizedMap);
+        } else if (data.monthlyKpis && Array.isArray(data.monthlyKpis) && data.monthlyKpis.length > 0) {
+          // 旧フラット形式から月別形式への初回自動移行（既存の手動実績は前月へ保存し、今月はクリーン開始）
+          const migrated = migrateLegacyKpisToMonthlyMap(data.monthlyKpis);
+          const cleanMigrated: Record<string, MonthlyKpi[]> = {};
+          Object.entries(migrated).forEach(([ym, list]) => {
+            cleanMigrated[ym] = cleanKpiList(list);
+          });
+          const mapStr = JSON.stringify(cleanMigrated);
+          localStorage.setItem('monthlyKpisByMonth', mapStr);
+          // 初回のみ Firestore へ monthlyKpisByMonth として保存させるため lastSyncStr は空のまま
+          lastSyncStr.current.monthlyKpisByMonth = '';
+          isFirestoreLoadedRef.current.monthlyKpisByMonth = true;
+          setMonthlyKpisByMonth(cleanMigrated);
+        } else {
+          isFirestoreLoadedRef.current.monthlyKpisByMonth = true;
         }
 
         // 6. ARCHIVED CYCLES 同期 (過去アーカイブ)
@@ -919,57 +1112,27 @@ function App() {
   }, [masterCardTemplate, isFirebaseLoaded]);
 
   useEffect(() => {
-    const cleanKpis = monthlyKpis.map(kpi => {
-      const obj: any = {
-        id: String(kpi.id),
-        title: String(kpi.title || ''),
-        type: kpi.type,
-        currentValue: kpi.currentValue
-      };
-      if (kpi.type === 'number' && typeof kpi.targetValue === 'number' && !Number.isNaN(kpi.targetValue)) {
-        obj.targetValue = kpi.targetValue;
+    const cleanMap: Record<string, MonthlyKpi[]> = {};
+    Object.entries(monthlyKpisByMonth).forEach(([ym, list]) => {
+      if (Array.isArray(list)) {
+        cleanMap[ym] = cleanKpiList(list);
       }
-      if (kpi.linkConfig && kpi.linkConfig.enabled) {
-        const linkObj: any = {
-          enabled: true,
-          sourceType: kpi.linkConfig.sourceType
-        };
-        if (kpi.linkConfig.operator) linkObj.operator = kpi.linkConfig.operator;
-        if (kpi.linkConfig.threshold !== undefined && !Number.isNaN(Number(kpi.linkConfig.threshold))) {
-          linkObj.threshold = Number(kpi.linkConfig.threshold);
-        }
-        if (kpi.linkConfig.taskName) linkObj.taskName = String(kpi.linkConfig.taskName);
-        if (kpi.linkConfig.ratingThreshold !== undefined) {
-          linkObj.ratingThreshold = Number(kpi.linkConfig.ratingThreshold);
-        }
-        obj.linkConfig = linkObj;
-      }
-      return obj;
     });
 
-    const currentStr = JSON.stringify(cleanKpis);
-    localStorage.setItem('monthlyKpis', currentStr);
-    
-    if (isFirebaseLoaded && db && isFirestoreLoadedRef.current.monthlyKpis && currentStr !== lastSyncStr.current.monthlyKpis) {
-      try {
-        const cleanPayload = JSON.parse(currentStr);
-        updateDoc(doc(db, 'appData', 'sharedState'), { monthlyKpis: cleanPayload })
-          .then(() => {
-            lastSyncStr.current.monthlyKpis = currentStr;
-          })
-          .catch(async (e) => {
-            if (e.code === 'not-found') {
-              await setDoc(doc(db!, 'appData', 'sharedState'), { monthlyKpis: cleanPayload });
-              lastSyncStr.current.monthlyKpis = currentStr;
-            } else {
-              console.error("Firestore sync error for monthlyKpis:", e);
-            }
-          });
-      } catch (err) {
-        console.error("Firestore serialization error for monthlyKpis:", err);
+    const currentStr = JSON.stringify(cleanMap);
+    localStorage.setItem('monthlyKpisByMonth', currentStr);
+    latestKpisByMonthRef.current = cleanMap;
+
+    if (isFirebaseLoaded && db && isFirestoreLoadedRef.current.monthlyKpisByMonth && currentStr !== lastSyncStr.current.monthlyKpisByMonth) {
+      if (kpisDebounceTimer.current) {
+        clearTimeout(kpisDebounceTimer.current);
       }
+      kpisDebounceTimer.current = setTimeout(() => {
+        kpisDebounceTimer.current = null;
+        performKpisSync(latestKpisByMonthRef.current);
+      }, 350);
     }
-  }, [monthlyKpis, isFirebaseLoaded]);
+  }, [monthlyKpisByMonth, isFirebaseLoaded]);
 
   const [isArchiveListOpen, setIsArchiveListOpen] = useState(false);
   const [isArchiveView, setIsArchiveView] = useState(false);
@@ -1720,7 +1883,16 @@ function App() {
     }
   };
 
+  const handleChangeKpiMonth = (targetMonth: string) => {
+    setSelectedKpiMonth(targetMonth);
+    setEditingKpiId(null);
+    setIsAddingKpi(false);
+  };
+
   const handleNavKpi = () => {
+    if (isKpiView && !viewingArchivedCycle && !isArchiveView && !isSettingsModalOpen) {
+      handleChangeKpiMonth(getCurrentYearMonth());
+    }
     setIsKpiView(true);
     setIsArchiveView(false);
     setIsArchiveListOpen(false);
@@ -2174,11 +2346,13 @@ function App() {
   };
 
   const renderMonthlyKpiView = () => {
-    const now = new Date();
-    const currentMonthDisplay = `${now.getFullYear()}年${now.getMonth() + 1}月`;
-    const currentYearMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const thisYearMonth = getCurrentYearMonth();
+    const currentYearMonth = selectedKpiMonth;
+    const currentMonthDisplay = formatYearMonthJP(currentYearMonth);
+    const isViewingCurrentMonth = currentYearMonth === thisYearMonth;
+    const isViewingPastMonth = currentYearMonth < thisYearMonth;
 
-    // 当月の全カードマップ（アーカイブ済み + 現在アクティブ）
+    // 選択中の月の全カードマップ（アーカイブ済み + 現在アクティブ）
     const monthlyCards: Record<string, any> = {};
     (archivedCycles || []).forEach(cycle => {
       if (cycle && cycle.cards) {
@@ -2222,6 +2396,47 @@ function App() {
           </div>
         </div>
         <hr className="header-divider" />
+
+        {/* Month Switcher Bar */}
+        <div className={`kpi-month-nav ${!isViewingCurrentMonth ? 'is-other-month' : ''}`}>
+          <button
+            type="button"
+            className="kpi-month-nav-btn"
+            onClick={() => handleChangeKpiMonth(shiftYearMonth(currentYearMonth, -1))}
+            title="前の月へ"
+            aria-label="前の月へ"
+          >
+            ◀
+          </button>
+
+          <div className="kpi-month-nav-center">
+            <span className="kpi-month-nav-label">{currentMonthDisplay}</span>
+            {!isViewingCurrentMonth && (
+              <>
+                <span className="kpi-month-status-tag">
+                  {isViewingPastMonth ? 'ARCHIVE' : 'FUTURE'}
+                </span>
+                <button
+                  type="button"
+                  className="kpi-month-today-btn"
+                  onClick={() => handleChangeKpiMonth(thisYearMonth)}
+                >
+                  今月へ
+                </button>
+              </>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="kpi-month-nav-btn"
+            onClick={() => handleChangeKpiMonth(shiftYearMonth(currentYearMonth, 1))}
+            title="次の月へ"
+            aria-label="次の月へ"
+          >
+            ▶
+          </button>
+        </div>
 
         {/* KPI Main Board */}
         <div className="table-container kpi-board-container">
@@ -2492,7 +2707,7 @@ function App() {
                                             ))
                                           ) : (
                                             <div className="kpi-transcribed-empty">
-                                              <span>※ HABITS CARDのサインオフノート（NEW THINGS）に記入した内容がここに自動で転記されます</span>
+                                              <span>※ {currentMonthDisplay}のHABITS CARD（NEW THINGS）に記入した内容がここに自動で転記されます</span>
                                             </div>
                                           )}
                                         </div>
@@ -2500,6 +2715,7 @@ function App() {
                                         {/* 自由追記メモ欄 */}
                                         <div className="kpi-text-area-wrapper" style={{ marginTop: '0.5rem' }}>
                                           <textarea
+                                            key={`${currentYearMonth}-sub-${kpi.id}`}
                                             className="kpi-textarea kpi-sub-textarea"
                                             placeholder="月次総括・振り返りメモ（任意入力）..."
                                             value={typeof kpi.currentValue === 'string' ? kpi.currentValue : ''}
@@ -2524,6 +2740,7 @@ function App() {
                                     <div className="kpi-interactive-area">
                                       <div className="kpi-text-area-wrapper">
                                         <textarea
+                                          key={`${currentYearMonth}-txt-${kpi.id}`}
                                           className="kpi-textarea"
                                           placeholder="読んだ本、観た映画、気付きなどを記録..."
                                           value={typeof kpi.currentValue === 'string' ? kpi.currentValue : ''}
