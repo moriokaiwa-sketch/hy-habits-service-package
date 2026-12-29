@@ -4,6 +4,12 @@ import SignatureCanvas from 'react-signature-canvas';
 import { db } from './firebase';
 import { doc, onSnapshot, setDoc, updateDoc } from 'firebase/firestore';
 import html2canvas from 'html2canvas';
+import {
+  extractAvailableArchiveYears,
+  filterCardsByYearMonth,
+  getNextDateString,
+  groupArchivedCyclesByYear
+} from './utils/archiveUtils';
 import './App.css';
 
 export class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean, error: Error | null }> {
@@ -1136,6 +1142,7 @@ function App() {
 
   const [isArchiveListOpen, setIsArchiveListOpen] = useState(false);
   const [isArchiveView, setIsArchiveView] = useState(false);
+  const [selectedArchiveYear, setSelectedArchiveYear] = useState<number>(() => new Date().getFullYear());
   const [viewingArchivedCycle, setViewingArchivedCycle] = useState<{ cycleData: Record<string, any>, activeDate: string } | null>(null);
 
   const displayCards = viewingArchivedCycle ? viewingArchivedCycle.cycleData : cards;
@@ -1537,6 +1544,8 @@ function App() {
       const el = document.getElementById('archive-latest-month');
       if (el) {
         el.scrollIntoView({ behavior, block: 'start' });
+      } else {
+        window.scrollTo({ top: 0, behavior });
       }
     };
     requestAnimationFrame(() => {
@@ -1549,7 +1558,7 @@ function App() {
     if (isArchiveView && !viewingArchivedCycle) {
       scrollToLatestArchiveMonth('auto');
     }
-  }, [isArchiveView, viewingArchivedCycle]);
+  }, [isArchiveView, viewingArchivedCycle, selectedArchiveYear]);
 
   const fetchRewardImage = async () => {
     if (!rewardImageUrls) {
@@ -1903,7 +1912,30 @@ function App() {
     }
   };
 
+  const handleChangeArchiveYear = (targetYear: number) => {
+    if (targetYear === selectedArchiveYear) {
+      scrollToLatestArchiveMonth('smooth');
+      return;
+    }
+    setSelectedArchiveYear(targetYear);
+  };
+
   const handleNavArchive = () => {
+    const currentYear = new Date().getFullYear();
+    const isAlreadyOnArchiveList =
+      isArchiveView && !viewingArchivedCycle && !isKpiView && !isSettingsModalOpen && !isEditingMasterTemplate;
+
+    if (isAlreadyOnArchiveList) {
+      if (selectedArchiveYear !== currentYear) {
+        setSelectedArchiveYear(currentYear);
+      } else {
+        scrollToLatestArchiveMonth('smooth');
+      }
+    } else if (!viewingArchivedCycle) {
+      // 他画面（CARD / KPI など）から初めて ARCHIVE 画面を開く場合は現在年を初期表示
+      setSelectedArchiveYear(currentYear);
+    }
+
     setIsKpiView(false);
     setIsArchiveView(true);
     setIsArchiveListOpen(false);
@@ -1912,7 +1944,6 @@ function App() {
     if (viewingArchivedCycle) {
       setViewingArchivedCycle(null);
     }
-    scrollToLatestArchiveMonth('smooth');
   };
 
   const handleNavSettings = () => {
@@ -2181,36 +2212,26 @@ function App() {
 
 
   const renderArchiveView = () => {
-    const groupedByMonth: Record<string, Array<{ cycle: any, shiftIndex: number }>> = {};
-    const cycleCountsByMonth: Record<string, number> = {};
+    const currentYear = new Date().getFullYear();
+    const availableYears = extractAvailableArchiveYears(archivedCycles, currentYear);
+    const activeYear = availableYears.includes(selectedArchiveYear) ? selectedArchiveYear : currentYear;
+    const activeYearIdx = availableYears.indexOf(activeYear);
+    const prevAvailableYear = activeYearIdx > 0 ? availableYears[activeYearIdx - 1] : null;
+    const nextAvailableYear = activeYearIdx >= 0 && activeYearIdx < availableYears.length - 1
+      ? availableYears[activeYearIdx + 1]
+      : null;
 
-    // 日付昇順（古い順）にソートして各月の通し番号（シフト1, 2...）を決定
-    const sortedCycles = [...archivedCycles].sort((a: any, b: any) => {
-      const getFirstDate = (c: any) => {
-        const dates = Object.keys(c.cards || {}).sort();
-        return dates[0] || '';
-      };
-      const dateA = getFirstDate(a);
-      const dateB = getFirstDate(b);
-      if (dateA && dateB) return dateA.localeCompare(dateB);
-      return (a.timestamp || 0) - (b.timestamp || 0);
-    });
+    const isViewingCurrentYear = activeYear === currentYear;
+    const isViewingPastYear = activeYear < currentYear;
 
-    sortedCycles.forEach((cycle: any) => {
-      const dates = Object.keys(cycle.cards || {}).sort();
-      if (dates.length === 0) return;
-      const firstDateStr = dates[0];
-      const monthStr = firstDateStr.substring(0, 7); // e.g. "2026-06"
-      
-      if (!cycleCountsByMonth[monthStr]) cycleCountsByMonth[monthStr] = 0;
-      cycleCountsByMonth[monthStr]++;
-      
-      if (!groupedByMonth[monthStr]) groupedByMonth[monthStr] = [];
-      groupedByMonth[monthStr].push({
-        cycle,
-        shiftIndex: cycleCountsByMonth[monthStr]
-      });
-    });
+    const monthGroups = groupArchivedCyclesByYear(archivedCycles, activeYear);
+
+    // 選択中の年にデータがない場合、データが存在する直近の前年を探す
+    const prevYearWithData = monthGroups.length === 0
+      ? availableYears
+          .filter(y => y < activeYear && groupArchivedCyclesByYear(archivedCycles, y).length > 0)
+          .pop() ?? null
+      : null;
 
     const getHeatClass = (card: any) => {
       if (!card) return 'heat-0';
@@ -2253,7 +2274,7 @@ function App() {
         <hr className="header-divider" />
 
         {!viewingArchivedCycle && Object.keys(cards).length > 0 && (
-          <div style={{ marginBottom: '1.25rem', marginTop: '0.25rem' }}>
+          <div style={{ marginBottom: '1rem', marginTop: '0.25rem' }}>
             <button 
               className="action-btn-archive-cycle"
               onClick={handleArchiveCycle}
@@ -2263,83 +2284,134 @@ function App() {
           </div>
         )}
 
+        {/* Year Switcher Bar (KPI月切り替えバーとトーン統一) */}
+        <div className={`archive-year-nav ${!isViewingCurrentYear ? 'is-other-year' : ''}`}>
+          <button
+            type="button"
+            className="archive-year-nav-btn"
+            disabled={prevAvailableYear === null}
+            onClick={() => prevAvailableYear !== null && handleChangeArchiveYear(prevAvailableYear)}
+            title="前の年へ"
+            aria-label="前の年へ"
+          >
+            ◀
+          </button>
+
+          <div className="archive-year-nav-center">
+            <span className="archive-year-nav-label">{activeYear}年</span>
+            {!isViewingCurrentYear && (
+              <>
+                <span className="archive-year-status-tag">
+                  {isViewingPastYear ? 'ARCHIVE' : 'FUTURE'}
+                </span>
+                <button
+                  type="button"
+                  className="archive-year-today-btn"
+                  onClick={() => handleChangeArchiveYear(currentYear)}
+                >
+                  今年へ
+                </button>
+              </>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="archive-year-nav-btn"
+            disabled={nextAvailableYear === null}
+            onClick={() => nextAvailableYear !== null && handleChangeArchiveYear(nextAvailableYear)}
+            title="次の年へ"
+            aria-label="次の年へ"
+          >
+            ▶
+          </button>
+        </div>
+
         <div className="archive-list-body">
-          {Object.keys(groupedByMonth).length === 0 ? (
+          {monthGroups.length === 0 ? (
             <div className="archive-empty-state">
-              <p>アーカイブされたサイクルはありません。</p>
+              <p className="archive-empty-title">
+                {archivedCycles.length === 0
+                  ? 'アーカイブされたサイクルはありません。'
+                  : `${activeYear}年のアーカイブはまだありません。`}
+              </p>
+              {prevYearWithData !== null && (
+                <button
+                  type="button"
+                  className="archive-empty-prev-year-btn"
+                  onClick={() => handleChangeArchiveYear(prevYearWithData)}
+                >
+                  ◀ {prevYearWithData}年の記録を見る
+                </button>
+              )}
             </div>
-          ) : (() => {
-            const sortedMonthKeys = Object.keys(groupedByMonth).sort();
-            return sortedMonthKeys.map((monthStr, mIdx) => {
-              const [, month] = monthStr.split('-');
-              const monthLabel = `${parseInt(month, 10)}月`; // "6月"
-              const isLatestMonth = mIdx === sortedMonthKeys.length - 1;
+          ) : (
+            monthGroups.map((monthGroup, mIdx) => {
+              const isLatestMonth = mIdx === monthGroups.length - 1;
               
               return (
                 <div 
-                  key={monthStr} 
+                  key={monthGroup.yearMonth} 
                   id={isLatestMonth ? "archive-latest-month" : undefined}
                   className="archive-month-group"
                 >
-                  <div className="archive-month-title">{monthLabel}</div>
-                  {groupedByMonth[monthStr].map(({ cycle }) => {
-                    const dates = Object.keys(cycle.cards || {}).sort();
-                    return (
-                      <div key={cycle.cycleId} className="archive-shift-group">
-                        <div className="archive-cards-row">
-                          {dates.map(dateStr => {
-                            const c = cycle.cards[dateStr];
-                            const dayNum = parseInt(dateStr.split('-')[2], 10);
-                            const shiftClass = getShiftClass(c?.currentShift || '');
-                            const heatClass = getHeatClass(c);
-                            const rating = Number(c?.dayRating) || 0;
-                            const hasNotes = Boolean(
-                              c?.newThings?.trim() || 
-                              c?.momentOfTheDay?.trim() || 
-                              c?.appreciate?.trim() || 
-                              c?.signOffNote?.trim()
-                            );
+                  <div className="archive-month-title">
+                    <span className="archive-month-year">{monthGroup.year}年</span> {monthGroup.month}月
+                  </div>
+                  {monthGroup.rows.map((row) => (
+                    <div key={`${monthGroup.yearMonth}-${row.cycleId}`} className="archive-shift-group">
+                      <div className="archive-cards-row">
+                        {row.entries.map(({ dateKey, parsed, card: c }) => {
+                          const dayNum = parsed.day;
+                          const shiftClass = getShiftClass(c?.currentShift || '');
+                          const heatClass = getHeatClass(c);
+                          const rating = Number(c?.dayRating) || 0;
+                          const hasNotes = Boolean(
+                            c?.newThings?.trim() || 
+                            c?.momentOfTheDay?.trim() || 
+                            c?.appreciate?.trim() || 
+                            c?.signOffNote?.trim()
+                          );
 
-                            return (
-                              <div 
-                                key={dateStr} 
-                                className={`archive-card-box ${shiftClass} ${heatClass}`}
-                                onClick={() => {
-                                  setIsKpiView(false);
-                                  setIsArchiveView(false);
-                                  setViewingArchivedCycle({ cycleData: cycle.cards, activeDate: dateStr });
-                                  setIsArchiveListOpen(false);
-                                  setIsEditMode(false); // Force execution mode UI for read-only
-                                }}
-                              >
-                                {rating > 0 && (
-                                  <div className="archive-card-stars" title={`the day度: ${rating}`}>
-                                    {Array.from({ length: Math.min(rating, 5) }).map((_, i) => (
-                                      <span key={i} className="archive-card-star">★</span>
-                                    ))}
-                                  </div>
-                                )}
+                          return (
+                            <div 
+                              key={dateKey} 
+                              className={`archive-card-box ${shiftClass} ${heatClass}`}
+                              onClick={() => {
+                                setIsKpiView(false);
+                                setIsArchiveView(false);
+                                setViewingArchivedCycle({ cycleData: row.cycle.cards, activeDate: dateKey });
+                                setIsArchiveListOpen(false);
+                                setIsEditMode(false); // Force execution mode UI for read-only
+                              }}
+                            >
+                              {rating > 0 && (
+                                <div className="archive-card-stars" title={`the day度: ${rating}`}>
+                                  {Array.from({ length: Math.min(rating, 5) }).map((_, i) => (
+                                    <span key={i} className="archive-card-star">★</span>
+                                  ))}
+                                </div>
+                              )}
 
-                                <div className="archive-card-date">{dayNum}</div>
+                              <div className="archive-card-date">{dayNum}</div>
 
-                                {hasNotes && (
-                                  <div className="archive-card-pencil" title="メモあり">
-                                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                                      <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />
-                                    </svg>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
+                              {hasNotes && (
+                                <div className="archive-card-pencil" title="メモあり">
+                                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />
+                                  </svg>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
-                    );
-                  })}
+                    </div>
+                  ))}
                 </div>
               );
-            });
-          })()}
+            })
+          )}
         </div>
       </div>
     );
@@ -2352,22 +2424,8 @@ function App() {
     const isViewingCurrentMonth = currentYearMonth === thisYearMonth;
     const isViewingPastMonth = currentYearMonth < thisYearMonth;
 
-    // 選択中の月の全カードマップ（アーカイブ済み + 現在アクティブ）
-    const monthlyCards: Record<string, any> = {};
-    (archivedCycles || []).forEach(cycle => {
-      if (cycle && cycle.cards) {
-        Object.entries(cycle.cards).forEach(([dateStr, card]) => {
-          if (dateStr.startsWith(currentYearMonth)) {
-            monthlyCards[dateStr] = card;
-          }
-        });
-      }
-    });
-    Object.entries(cards || {}).forEach(([dateStr, card]) => {
-      if (dateStr.startsWith(currentYearMonth)) {
-        monthlyCards[dateStr] = card;
-      }
-    });
+    // 選択中の月（YYYY-MM完全一致）の全カードマップ（アーカイブ済み + 現在アクティブ）
+    const monthlyCards = filterCardsByYearMonth(archivedCycles, cards, currentYearMonth);
 
     // 選択可能なタスク一覧（マスターテンプレート＋現在のカードから一意抽出）
     const availableHabitTasks: string[] = Array.from(new Set([
@@ -3221,10 +3279,7 @@ function App() {
                 const sortedDates = Object.keys(cards).sort();
                 if (sortedDates.length > 0) {
                   const latest = sortedDates[sortedDates.length - 1];
-                  const [y, m, d] = latest.split('-').map(Number);
-                  const nextDate = new Date(y, m - 1, d + 1);
-                  const nextDateStr = `${nextDate.getFullYear()}-${String(nextDate.getMonth() + 1).padStart(2, '0')}-${String(nextDate.getDate()).padStart(2, '0')}`;
-                  setSelectedIssueDate(nextDateStr);
+                  setSelectedIssueDate(getNextDateString(latest, getTodayDate()));
                 } else {
                   setSelectedIssueDate(getTodayDate());
                 }
