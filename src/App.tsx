@@ -10,6 +10,8 @@ import {
   getNextDateString,
   groupArchivedCyclesByYear
 } from './utils/archiveUtils';
+import { MonthlyPhotosSection } from './components/MonthlyPhotosSection';
+import { MonthlyPhoto } from './services/monthlyPhotosService';
 import './App.css';
 
 export class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean, error: Error | null }> {
@@ -112,6 +114,43 @@ export interface MonthlyKpi {
   currentValue: boolean | number | string;
   linkConfig?: KpiLinkConfig;
 }
+
+export interface MonthlyMeta {
+  theme: string;
+  kanji: string;
+  song: string;
+}
+
+const EMPTY_MONTHLY_META: MonthlyMeta = {
+  theme: '',
+  kanji: '',
+  song: ''
+};
+
+const sanitizeMonthlyMeta = (raw: any): MonthlyMeta => {
+  if (!raw || typeof raw !== 'object') {
+    return { ...EMPTY_MONTHLY_META };
+  }
+  return {
+    theme: typeof raw.theme === 'string' ? raw.theme : '',
+    kanji: typeof raw.kanji === 'string' ? raw.kanji : '',
+    song: typeof raw.song === 'string' ? raw.song : ''
+  };
+};
+
+const cleanMonthlyMetaMap = (raw: any): Record<string, MonthlyMeta> => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const clean: Record<string, MonthlyMeta> = {};
+  Object.entries(raw).forEach(([ym, meta]) => {
+    if (typeof ym === 'string' && /^\d{4}-\d{2}$/.test(ym)) {
+      const sanitized = sanitizeMonthlyMeta(meta);
+      clean[ym] = sanitized;
+    }
+  });
+  return clean;
+};
 
 const defaultMonthlyKpis: MonthlyKpi[] = [
   {
@@ -282,6 +321,17 @@ const getMonthlyNewThingsList = (monthlyCards: Record<string, any>): { dateStr: 
       dateStr,
       shift: formatShift(card.currentShift || ''),
       text: card.newThings.trim()
+    }));
+};
+
+const getMonthlyDailyMemosList = (monthlyCards: Record<string, any>): { dateStr: string; shift: string; text: string }[] => {
+  return Object.entries(monthlyCards)
+    .filter(([_, card]) => card && typeof card.signOffNote === 'string' && card.signOffNote.trim().length > 0)
+    .sort(([dateA], [dateB]) => dateA.localeCompare(dateB))
+    .map(([dateStr, card]) => ({
+      dateStr,
+      shift: formatShift(card.currentShift || ''),
+      text: card.signOffNote.trim()
     }));
 };
 
@@ -741,6 +791,54 @@ function App() {
     });
   };
 
+  // 月次メタデータ（THEME / 今月の一文字 / 今月の一曲）
+  const [monthlyMetaByMonth, setMonthlyMetaByMonth] = useState<Record<string, MonthlyMeta>>(() => {
+    const saved = localStorage.getItem('monthlyMetaByMonth');
+    if (saved) {
+      try {
+        return cleanMonthlyMetaMap(JSON.parse(saved));
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    return {};
+  });
+
+  // DAILY MEMOS アコーディオン（デフォルト折りたたみ）& コピー完了フィードバック
+  const [isDailyMemosOpen, setIsDailyMemosOpen] = useState(false);
+  const [dailyMemosCopied, setDailyMemosCopied] = useState(false);
+
+  // 月次写真メモリキャッシュ（localStorage には一切保存しない）
+  const [monthlyPhotosCache, setMonthlyPhotosCache] = useState<Record<string, MonthlyPhoto[]>>({});
+  const loadedPhotoMonthsRef = useRef<Set<string>>(new Set());
+
+  const handleUpdateMonthPhotos = (
+    monthKey: string,
+    updater: MonthlyPhoto[] | ((prev: MonthlyPhoto[]) => MonthlyPhoto[])
+  ) => {
+    setMonthlyPhotosCache(prev => {
+      const current = prev[monthKey] || [];
+      const next = typeof updater === 'function' ? updater(current) : updater;
+      return {
+        ...prev,
+        [monthKey]: next
+      };
+    });
+  };
+
+  const handleUpdateMonthlyMeta = (field: keyof MonthlyMeta, value: string) => {
+    setMonthlyMetaByMonth(prev => {
+      const current = prev[selectedKpiMonth] || { ...EMPTY_MONTHLY_META };
+      return {
+        ...prev,
+        [selectedKpiMonth]: {
+          ...current,
+          [field]: value
+        }
+      };
+    });
+  };
+
   const [isKpiView, setIsKpiView] = useState(false);
   const [editingKpiId, setEditingKpiId] = useState<string | null>(null);
   const [editKpiTitle, setEditKpiTitle] = useState('');
@@ -765,13 +863,14 @@ function App() {
   const [isEditingMasterTemplate, setIsEditingMasterTemplate] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'menu' | 'rewards'>('menu');
 
-  const lastSyncStr = useRef({ cards: '', templates: '', rewardImageUrls: '', archivedCycles: '', masterCardTemplate: '', monthlyKpisByMonth: '' });
+  const lastSyncStr = useRef({ cards: '', templates: '', rewardImageUrls: '', archivedCycles: '', masterCardTemplate: '', monthlyKpisByMonth: '', monthlyMetaByMonth: '' });
   const [isFirebaseLoaded, setIsFirebaseLoaded] = useState(false);
   const isFirestoreLoadedRef = useRef({
     cards: false,
     templates: false,
     masterCardTemplate: false,
     monthlyKpisByMonth: false,
+    monthlyMetaByMonth: false,
     archivedCycles: false
   });
   const cardsDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -780,6 +879,30 @@ function App() {
   const kpisDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestKpisByMonthRef = useRef<Record<string, MonthlyKpi[]>>(monthlyKpisByMonth);
   latestKpisByMonthRef.current = monthlyKpisByMonth;
+  const metaDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestMetaByMonthRef = useRef<Record<string, MonthlyMeta>>(monthlyMetaByMonth);
+  latestMetaByMonthRef.current = monthlyMetaByMonth;
+
+  // Direct Firestore Sync functions for monthlyMetaByMonth
+  const performMetaSync = async (metaMapToSync: Record<string, MonthlyMeta>) => {
+    if (!db || !isFirestoreLoadedRef.current.monthlyMetaByMonth) return;
+    const cleanMap = cleanMonthlyMetaMap(metaMapToSync);
+    const currentStr = JSON.stringify(cleanMap);
+    if (currentStr === lastSyncStr.current.monthlyMetaByMonth) return;
+    try {
+      const cleanPayload = JSON.parse(currentStr);
+      await updateDoc(doc(db!, 'appData', 'sharedState'), { monthlyMetaByMonth: cleanPayload }).catch(async (e) => {
+        if (e.code === 'not-found') {
+          await setDoc(doc(db!, 'appData', 'sharedState'), { monthlyMetaByMonth: cleanPayload });
+        } else {
+          throw e;
+        }
+      });
+      lastSyncStr.current.monthlyMetaByMonth = currentStr;
+    } catch (err) {
+      console.error("Firestore sync error for monthlyMetaByMonth:", err);
+    }
+  };
 
   // Direct Firestore Sync functions for monthlyKpisByMonth
   const performKpisSync = async (kpisMapToSync: Record<string, MonthlyKpi[]>) => {
@@ -863,6 +986,11 @@ function App() {
         clearTimeout(kpisDebounceTimer.current);
         kpisDebounceTimer.current = null;
         performKpisSync(latestKpisByMonthRef.current);
+      }
+      if (metaDebounceTimer.current) {
+        clearTimeout(metaDebounceTimer.current);
+        metaDebounceTimer.current = null;
+        performMetaSync(latestMetaByMonthRef.current);
       }
     };
 
@@ -1060,6 +1188,21 @@ function App() {
           isFirestoreLoadedRef.current.archivedCycles = true;
           setArchivedCycles(data.archivedCycles);
         }
+
+        // 7. MONTHLY META BY MONTH 同期 (月次テーマ・一文字・一曲)
+        if (data.monthlyMetaByMonth && typeof data.monthlyMetaByMonth === 'object' && !Array.isArray(data.monthlyMetaByMonth)) {
+          const cleanMeta = cleanMonthlyMetaMap(data.monthlyMetaByMonth);
+          const metaStr = JSON.stringify(cleanMeta);
+          localStorage.setItem('monthlyMetaByMonth', metaStr);
+          lastSyncStr.current.monthlyMetaByMonth = metaStr;
+          isFirestoreLoadedRef.current.monthlyMetaByMonth = true;
+          setMonthlyMetaByMonth(cleanMeta);
+        } else {
+          if (!lastSyncStr.current.monthlyMetaByMonth) {
+            lastSyncStr.current.monthlyMetaByMonth = '{}';
+          }
+          isFirestoreLoadedRef.current.monthlyMetaByMonth = true;
+        }
       }
       setIsFirebaseLoaded(true);
     }, (error) => {
@@ -1139,6 +1282,23 @@ function App() {
       }, 350);
     }
   }, [monthlyKpisByMonth, isFirebaseLoaded]);
+
+  useEffect(() => {
+    const cleanMap = cleanMonthlyMetaMap(monthlyMetaByMonth);
+    const currentStr = JSON.stringify(cleanMap);
+    localStorage.setItem('monthlyMetaByMonth', currentStr);
+    latestMetaByMonthRef.current = cleanMap;
+
+    if (isFirebaseLoaded && db && isFirestoreLoadedRef.current.monthlyMetaByMonth && currentStr !== lastSyncStr.current.monthlyMetaByMonth) {
+      if (metaDebounceTimer.current) {
+        clearTimeout(metaDebounceTimer.current);
+      }
+      metaDebounceTimer.current = setTimeout(() => {
+        metaDebounceTimer.current = null;
+        performMetaSync(latestMetaByMonthRef.current);
+      }, 350);
+    }
+  }, [monthlyMetaByMonth, isFirebaseLoaded]);
 
   const [isArchiveListOpen, setIsArchiveListOpen] = useState(false);
   const [isArchiveView, setIsArchiveView] = useState(false);
@@ -2426,6 +2586,8 @@ function App() {
 
     // 選択中の月（YYYY-MM完全一致）の全カードマップ（アーカイブ済み + 現在アクティブ）
     const monthlyCards = filterCardsByYearMonth(archivedCycles, cards, currentYearMonth);
+    const currentMeta: MonthlyMeta = monthlyMetaByMonth[currentYearMonth] || EMPTY_MONTHLY_META;
+    const dailyMemosList = getMonthlyDailyMemosList(monthlyCards);
 
     // 選択可能なタスク一覧（マスターテンプレート＋現在のカードから一意抽出）
     const availableHabitTasks: string[] = Array.from(new Set([
@@ -2494,6 +2656,62 @@ function App() {
           >
             ▶
           </button>
+        </div>
+
+        {/* MONTHLY STRATEGY HEADER（今月のテーマ・一文字・一曲） */}
+        <div className="table-container kpi-strategy-card">
+          <div className="table-header category-header-single kpi-section-header">
+            <span className="kpi-section-title">MONTHLY STRATEGY</span>
+            <span className="kpi-strategy-tag">THEME / LOG</span>
+          </div>
+
+          <div className="kpi-strategy-theme-row">
+            <label className="kpi-strategy-label" htmlFor={`kpi-theme-${currentYearMonth}`}>
+              THEME
+            </label>
+            <input
+              id={`kpi-theme-${currentYearMonth}`}
+              key={`${currentYearMonth}-theme`}
+              type="text"
+              className="kpi-strategy-theme-input"
+              value={currentMeta.theme}
+              onChange={(e) => handleUpdateMonthlyMeta('theme', e.target.value)}
+              placeholder="今月のテーマ（例: Re:Born / つつましく暮らす）"
+            />
+          </div>
+
+          <div className="kpi-strategy-bottom-grid">
+            <div className="kpi-strategy-kanji-cell">
+              <label className="kpi-strategy-label" htmlFor={`kpi-kanji-${currentYearMonth}`}>
+                今月の一文字
+              </label>
+              <input
+                id={`kpi-kanji-${currentYearMonth}`}
+                key={`${currentYearMonth}-kanji`}
+                type="text"
+                maxLength={4}
+                className="kpi-strategy-kanji-input"
+                value={currentMeta.kanji}
+                onChange={(e) => handleUpdateMonthlyMeta('kanji', e.target.value)}
+                placeholder="一"
+              />
+            </div>
+
+            <div className="kpi-strategy-song-cell">
+              <label className="kpi-strategy-label" htmlFor={`kpi-song-${currentYearMonth}`}>
+                今月の一曲
+              </label>
+              <input
+                id={`kpi-song-${currentYearMonth}`}
+                key={`${currentYearMonth}-song`}
+                type="text"
+                className="kpi-strategy-song-input"
+                value={currentMeta.song}
+                onChange={(e) => handleUpdateMonthlyMeta('song', e.target.value)}
+                placeholder="曲名 / アーティスト"
+              />
+            </div>
+          </div>
         </div>
 
         {/* KPI Main Board */}
@@ -3141,6 +3359,79 @@ function App() {
                 </button>
               </div>
             )}
+        </div>
+
+        {/* MONTHLY PHOTOS（厳選フォトグリッド） */}
+        <MonthlyPhotosSection
+          monthKey={currentYearMonth}
+          monthDisplay={currentMonthDisplay}
+          photosCache={monthlyPhotosCache}
+          loadedMonthsRef={loadedPhotoMonthsRef}
+          onUpdateMonthPhotos={handleUpdateMonthPhotos}
+        />
+
+        {/* DAILY MEMOS [AUTO]（日々の自由メモ自動集約・アコーディオン） */}
+        <div className="table-container kpi-daily-memos-card">
+          <button
+            type="button"
+            className="table-header category-header-single kpi-daily-memos-header"
+            onClick={() => setIsDailyMemosOpen(prev => !prev)}
+            aria-expanded={isDailyMemosOpen}
+          >
+            <div className="kpi-section-header-left">
+              <span className="kpi-section-title">DAILY MEMOS</span>
+              <span className="kpi-linked-badge kpi-daily-memos-auto-badge">AUTO</span>
+              <span className="kpi-daily-memos-count">{dailyMemosList.length} ITEMS</span>
+            </div>
+            <span className="kpi-daily-memos-chevron" aria-hidden="true">
+              {isDailyMemosOpen ? '▲' : '▼'}
+            </span>
+          </button>
+
+          {isDailyMemosOpen && (
+            <div className="kpi-daily-memos-body">
+              {dailyMemosList.length > 0 && (
+                <div className="kpi-daily-memos-toolbar">
+                  <button
+                    type="button"
+                    className={`kpi-daily-memos-copy-btn ${dailyMemosCopied ? 'is-copied' : ''}`}
+                    onClick={async () => {
+                      const formatted = dailyMemosList
+                        .map(item => `[${formatNoteDate(item.dateStr, item.shift)}]\n${item.text}`)
+                        .join('\n\n');
+                      try {
+                        await navigator.clipboard.writeText(formatted);
+                        setDailyMemosCopied(true);
+                        setTimeout(() => setDailyMemosCopied(false), 1800);
+                      } catch (err) {
+                        console.error('Failed to copy daily memos:', err);
+                        alert('クリップボードへのコピーに失敗しました。');
+                      }
+                    }}
+                  >
+                    {dailyMemosCopied ? '✓ COPIED' : '📋 月分メモを一括コピー'}
+                  </button>
+                </div>
+              )}
+
+              {dailyMemosList.length === 0 ? (
+                <div className="kpi-transcribed-empty">
+                  <span>※ {currentMonthDisplay}のHABITS CARD（MEMO欄）に記入した内容が日付順でここに自動集約されます</span>
+                </div>
+              ) : (
+                <div className="kpi-daily-memos-list">
+                  {dailyMemosList.map(item => (
+                    <div key={item.dateStr} className="kpi-daily-memo-item">
+                      <span className="kpi-daily-memo-date-badge">
+                        {formatNoteDate(item.dateStr, item.shift)}
+                      </span>
+                      <div className="kpi-daily-memo-text">{item.text}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     );
