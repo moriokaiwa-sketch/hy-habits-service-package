@@ -1,0 +1,151 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Personal single-user habits-tracking PWA ("habits-card").
+    // IMPORTANT SECURITY ASSUMPTION:
+    //   This application currently does NOT use Firebase Authentication
+    //   (src/firebase.ts initializes only Cloud Firestore). Access is
+    //   strictly scoped to the two application paths below, and all other
+    //   paths are denied by default. Before sharing this app broadly or
+    //   supporting multiple users, add Firebase Auth and owner checks.
+    //
+    // Document: appData/sharedState
+    // Operations: read (onSnapshot), create (setDoc), update (updateDoc / setDoc merge)
+    // Delete: denied (never deleted by the client)
+    // Fields (all optional for partial updates & legacy compatibility):
+    //   - cards: map (size <= 1000) - Daily habit cards keyed by YYYY-MM-DD
+    //   - archivedCycles: list (size <= 500) - Archived habit cycles
+    //   - monthlyKpis: list (size <= 200) - Legacy flat monthly KPIs list
+    //   - monthlyKpisByMonth: map (size <= 240) - Monthly KPIs keyed by YYYY-MM
+    //   - monthlyMetaByMonth: map (size <= 240) - Monthly theme/word/song keyed by YYYY-MM
+    //   - masterCardTemplate: list (size <= 100) - Master card category template
+    //   - templates: map (size <= 50) - Shift-based category templates
+    //   - rewardImageUrls: string (size <= 50000) - Newline-separated reward image URLs
+    //
+    // Subcollection: appData/sharedState/monthlyPhotos/{photoId}
+    // Operations: read (getDocs with where('monthKey', '==', monthKey)),
+    //             create (addDoc), update (updateDoc caption only), delete (deleteDoc)
+    // Fields (strict schema - no extraneous fields allowed):
+    //   - monthKey: string (required, immutable, format YYYY-MM, month 01-12)
+    //   - imageData: string (required, immutable, Data URL starting with "data:image/",
+    //                        non-SVG, 15..450000 chars)
+    //   - caption: string (required, mutable, 0..500 chars)
+    //   - createdAt: int (required, immutable, epoch ms > 0 and <= 9999999999999)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Standard auth helpers (reserved for future Firebase Auth hardening)
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate required fields exist on the resulting document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate the document contains only allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate immutable fields have not been modified, added, or removed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate YYYY-MM format with valid calendar month (01-12)
+    function isValidMonthKey(monthKey) {
+      return monthKey is string &&
+        monthKey.matches('^\\d{4}-(0[1-9]|1[0-2])$');
+    }
+
+    // Validate compressed image Data URL using O(1) prefix checks (avoids RE2 limits on 450KB strings)
+    function isValidImageDataUrl(imageData) {
+      return imageData is string &&
+        imageData.size() >= 15 &&
+        imageData.size() <= 450000 &&
+        imageData[0:11] == 'data:image/' &&
+        imageData[0:14].lower() != 'data:image/svg';
+    }
+
+    // ===============================================================
+    // Domain Validators (called in BOTH create and update)
+    // ===============================================================
+
+    // Validates known fields of appData/sharedState without breaking legacy fields or partial updates
+    function isValidSharedState(data) {
+      return data is map &&
+        data.keys().size() <= 50 &&
+        (!('cards' in data) || (data.cards is map && data.cards.size() <= 1000)) &&
+        (!('archivedCycles' in data) || (data.archivedCycles is list && data.archivedCycles.size() <= 500)) &&
+        (!('monthlyKpis' in data) || (data.monthlyKpis is list && data.monthlyKpis.size() <= 200)) &&
+        (!('monthlyKpisByMonth' in data) || (data.monthlyKpisByMonth is map && data.monthlyKpisByMonth.size() <= 240)) &&
+        (!('monthlyMetaByMonth' in data) || (data.monthlyMetaByMonth is map && data.monthlyMetaByMonth.size() <= 240)) &&
+        (!('masterCardTemplate' in data) || (data.masterCardTemplate is list && data.masterCardTemplate.size() <= 100)) &&
+        (!('templates' in data) || (data.templates is map && data.templates.size() <= 50)) &&
+        (!('rewardImageUrls' in data) || (data.rewardImageUrls is string && data.rewardImageUrls.size() <= 50000));
+    }
+
+    // Validates strict schema, types, formats, and size bounds for monthlyPhotos documents
+    function isValidMonthlyPhoto(data) {
+      return hasRequiredFields(['monthKey', 'imageData', 'caption', 'createdAt']) &&
+        hasOnlyAllowedFields(['monthKey', 'imageData', 'caption', 'createdAt']) &&
+        isValidMonthKey(data.monthKey) &&
+        isValidImageDataUrl(data.imageData) &&
+        data.caption is string && data.caption.size() <= 500 &&
+        data.createdAt is int && data.createdAt > 0 && data.createdAt <= 9999999999999;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Default deny for all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Personal single-user shared application state
+    match /appData/sharedState {
+      allow read: if true;
+      allow create: if isValidSharedState(request.resource.data);
+      allow update: if isValidSharedState(request.resource.data);
+      allow delete: if false;
+
+      // Monthly photos subcollection (queried by where('monthKey', '==', monthKey))
+      match /monthlyPhotos/{photoId} {
+        allow read: if true;
+        allow create: if isValidMonthlyPhoto(request.resource.data);
+        allow update: if isValidMonthlyPhoto(request.resource.data) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['caption']) &&
+          areImmutableFieldsUnchanged(['monthKey', 'imageData', 'createdAt']);
+        allow delete: if true;
+      }
+    }
+  }
+}
