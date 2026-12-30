@@ -93,10 +93,15 @@ export const getNextDateString = (dateStr: string, fallbackDate?: string): strin
 };
 
 /**
- * archivedCycles 内に1枚以上カードが存在するすべての年 ＋ 現在年を
+ * archivedCycles / scheduledDays / activeCards 内に1枚以上存在するすべての年 ＋ 現在年を
  * 重複なく昇順で抽出する。
  */
-export const extractAvailableArchiveYears = (archivedCycles: any[], currentYear: number): number[] => {
+export const extractAvailableArchiveYears = (
+  archivedCycles: any[],
+  currentYear: number,
+  scheduledDays?: Record<string, { date: string; shift: string; blockId: string }>,
+  activeCards?: Record<string, any>
+): number[] => {
   const yearSet = new Set<number>([currentYear]);
   (archivedCycles || []).forEach((cycle: any) => {
     if (!cycle || !cycle.cards || typeof cycle.cards !== 'object') return;
@@ -104,6 +109,14 @@ export const extractAvailableArchiveYears = (archivedCycles: any[], currentYear:
       const parsed = parseCardDateKey(dateKey, cycle.timestamp);
       yearSet.add(parsed.year);
     });
+  });
+  Object.keys(scheduledDays || {}).forEach((dateKey) => {
+    const parsed = parseCardDateKey(dateKey);
+    yearSet.add(parsed.year);
+  });
+  Object.keys(activeCards || {}).forEach((dateKey) => {
+    const parsed = parseCardDateKey(dateKey);
+    yearSet.add(parsed.year);
   });
   return Array.from(yearSet).sort((a, b) => a - b);
 };
@@ -197,4 +210,187 @@ export const filterCardsByYearMonth = (
   });
 
   return monthlyCards;
+};
+
+export interface ArchiveOverviewTile {
+  dateKey: string;
+  parsed: ParsedCardDate;
+  source: 'archived' | 'scheduled' | 'manual';
+  card: any | null;
+  shift: string;
+  isPlanned: boolean;
+  blockId?: string;
+  archivedCycle?: any;
+}
+
+export interface ArchiveOverviewRow {
+  rowKey: string;
+  source: 'archived' | 'scheduled' | 'manual';
+  firstDate: string;
+  timestamp: number;
+  tiles: ArchiveOverviewTile[];
+}
+
+export interface ArchiveOverviewMonthGroup {
+  year: number;
+  month: number;
+  yearMonth: string; // "YYYY-MM"
+  rows: ArchiveOverviewRow[];
+}
+
+/**
+ * ARCHIVE 画面の「月間シフト俯瞰マップ」用に、以下3ソースを統合して
+ * 指定年（selectedYear）の 月昇順 ＞ ブロック行昇順 ＞ 日付昇順 で返す。
+ * 1. archivedCycles（既存アーカイブ）
+ * 2. scheduledDays（シフト予定：activeCards に実体があればヒートマップ、無ければ空枠タイル）
+ * 3. activeCards のうち上記1・2に属さない手動発行カード
+ */
+export const buildArchiveOverviewByYear = (
+  archivedCycles: any[],
+  scheduledDays: Record<string, { date: string; shift: string; blockId: string }>,
+  activeCards: Record<string, any>,
+  selectedYear: number
+): ArchiveOverviewMonthGroup[] => {
+  const monthMap = new Map<string, ArchiveOverviewMonthGroup>();
+  const archivedDateSet = new Set<string>();
+  const scheduledDateSet = new Set<string>();
+
+  const ensureMonthGroup = (year: number, month: number, yearMonth: string): ArchiveOverviewMonthGroup => {
+    let group = monthMap.get(yearMonth);
+    if (!group) {
+      group = { year, month, yearMonth, rows: [] };
+      monthMap.set(yearMonth, group);
+    }
+    return group;
+  };
+
+  // 1. 既存の archivedCycles をそのまま展開（最優先で互換表示）
+  (archivedCycles || []).forEach((cycle: any, cycleIdx: number) => {
+    if (!cycle || !cycle.cards || typeof cycle.cards !== 'object') return;
+    const cycleId = String(cycle.cycleId || `cycle-${cycle.timestamp || cycleIdx}`);
+    const timestamp = typeof cycle.timestamp === 'number' ? cycle.timestamp : 0;
+
+    const tilesByMonth = new Map<string, ArchiveOverviewTile[]>();
+    Object.entries(cycle.cards).forEach(([dateKey, card]) => {
+      const parsed = parseCardDateKey(dateKey, timestamp);
+      archivedDateSet.add(parsed.normalizedDate);
+      if (parsed.year !== selectedYear) return;
+      const list = tilesByMonth.get(parsed.yearMonth) || [];
+      list.push({
+        dateKey,
+        parsed,
+        source: 'archived',
+        card,
+        shift: (card as any)?.currentShift || '',
+        isPlanned: false,
+        archivedCycle: cycle
+      });
+      tilesByMonth.set(parsed.yearMonth, list);
+    });
+
+    tilesByMonth.forEach((tiles, yearMonth) => {
+      tiles.sort((a, b) => a.parsed.normalizedDate.localeCompare(b.parsed.normalizedDate));
+      const { year, month } = tiles[0].parsed;
+      const group = ensureMonthGroup(year, month, yearMonth);
+      group.rows.push({
+        rowKey: `archived-${yearMonth}-${cycleId}`,
+        source: 'archived',
+        firstDate: tiles[0].parsed.normalizedDate,
+        timestamp,
+        tiles
+      });
+    });
+  });
+
+  // 2. scheduledDays を (yearMonth, blockId) 単位でグルーピング（archivedCycles にある日は除外）
+  const scheduledBlocksByMonth = new Map<string, Map<string, ArchiveOverviewTile[]>>();
+  Object.values(scheduledDays || {}).forEach((sched) => {
+    if (!sched || !sched.date || !sched.blockId) return;
+    const parsed = parseCardDateKey(sched.date);
+    if (archivedDateSet.has(parsed.normalizedDate)) return;
+    scheduledDateSet.add(parsed.normalizedDate);
+    if (parsed.year !== selectedYear) return;
+
+    const cardEntity = activeCards?.[parsed.normalizedDate] || activeCards?.[sched.date] || null;
+    const tile: ArchiveOverviewTile = {
+      dateKey: parsed.normalizedDate,
+      parsed,
+      source: 'scheduled',
+      card: cardEntity,
+      shift: cardEntity?.currentShift || sched.shift,
+      isPlanned: !cardEntity,
+      blockId: sched.blockId
+    };
+
+    let blockMap = scheduledBlocksByMonth.get(parsed.yearMonth);
+    if (!blockMap) {
+      blockMap = new Map();
+      scheduledBlocksByMonth.set(parsed.yearMonth, blockMap);
+    }
+    const list = blockMap.get(sched.blockId) || [];
+    list.push(tile);
+    blockMap.set(sched.blockId, list);
+  });
+
+  scheduledBlocksByMonth.forEach((blockMap, yearMonth) => {
+    blockMap.forEach((tiles, blockId) => {
+      tiles.sort((a, b) => a.parsed.normalizedDate.localeCompare(b.parsed.normalizedDate));
+      const { year, month } = tiles[0].parsed;
+      const group = ensureMonthGroup(year, month, yearMonth);
+      group.rows.push({
+        rowKey: `scheduled-${yearMonth}-${blockId}`,
+        source: 'scheduled',
+        firstDate: tiles[0].parsed.normalizedDate,
+        timestamp: 0,
+        tiles
+      });
+    });
+  });
+
+  // 3. archivedCycles にも scheduledDays にも属さない手動発行 cards を月別にまとめる
+  const manualTilesByMonth = new Map<string, ArchiveOverviewTile[]>();
+  Object.entries(activeCards || {}).forEach(([dateKey, card]) => {
+    if (!card) return;
+    const parsed = parseCardDateKey(dateKey);
+    if (archivedDateSet.has(parsed.normalizedDate) || scheduledDateSet.has(parsed.normalizedDate)) return;
+    if (parsed.year !== selectedYear) return;
+
+    const list = manualTilesByMonth.get(parsed.yearMonth) || [];
+    list.push({
+      dateKey,
+      parsed,
+      source: 'manual',
+      card,
+      shift: card.currentShift || '',
+      isPlanned: false
+    });
+    manualTilesByMonth.set(parsed.yearMonth, list);
+  });
+
+  manualTilesByMonth.forEach((tiles, yearMonth) => {
+    tiles.sort((a, b) => a.parsed.normalizedDate.localeCompare(b.parsed.normalizedDate));
+    const { year, month } = tiles[0].parsed;
+    const group = ensureMonthGroup(year, month, yearMonth);
+    group.rows.push({
+      rowKey: `manual-${yearMonth}`,
+      source: 'manual',
+      firstDate: tiles[0].parsed.normalizedDate,
+      timestamp: 0,
+      tiles
+    });
+  });
+
+  const sortedGroups = Array.from(monthMap.values()).sort((a, b) =>
+    a.yearMonth.localeCompare(b.yearMonth)
+  );
+
+  sortedGroups.forEach((group) => {
+    group.rows.sort((a, b) => {
+      const dateCmp = a.firstDate.localeCompare(b.firstDate);
+      if (dateCmp !== 0) return dateCmp;
+      return a.timestamp - b.timestamp;
+    });
+  });
+
+  return sortedGroups;
 };

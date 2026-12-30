@@ -5,13 +5,23 @@ import { db } from './firebase';
 import { doc, onSnapshot, setDoc, updateDoc } from 'firebase/firestore';
 import html2canvas from 'html2canvas';
 import {
+  buildArchiveOverviewByYear,
   extractAvailableArchiveYears,
   filterCardsByYearMonth,
-  getNextDateString,
-  groupArchivedCyclesByYear
+  getNextDateString
 } from './utils/archiveUtils';
+import {
+  cleanScheduledDaysMap,
+  getBlockDatesByBlockId,
+  getOrderedScheduleBlocks,
+  normalizeShiftType,
+  ScheduledDay,
+  ShiftType,
+  VALID_SHIFTS
+} from './utils/scheduleUtils';
 import { MonthlyPhotosSection } from './components/MonthlyPhotosSection';
 import { MonthlyPhoto } from './services/monthlyPhotosService';
+import { ShiftPlannerModal } from './components/ShiftPlannerModal';
 import './App.css';
 
 export class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean, error: Error | null }> {
@@ -839,6 +849,27 @@ function App() {
     });
   };
 
+  // 月次シフト予定（Phase 2: 遅延カード生成 & 自動サイクル切替用）
+  const [scheduledDays, setScheduledDays] = useState<Record<string, ScheduledDay>>(() => {
+    const saved = localStorage.getItem('scheduledDays');
+    if (saved) {
+      try {
+        return cleanScheduledDaysMap(JSON.parse(saved));
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    return {};
+  });
+  const [isShiftPlannerOpen, setIsShiftPlannerOpen] = useState(false);
+  const [shiftPlannerInitialMonth, setShiftPlannerInitialMonth] = useState<string>(() => getCurrentYearMonth());
+  const [selectedCycleBlockId, setSelectedCycleBlockId] = useState<string | null>(null);
+
+  // 急なシフト変更モーダル用 state
+  const [isChangeShiftModalOpen, setIsChangeShiftModalOpen] = useState(false);
+  const [changeShiftDraft, setChangeShiftDraft] = useState<ShiftType>('D');
+  const [changeShiftRebuildTasks, setChangeShiftRebuildTasks] = useState(false);
+
   const [isKpiView, setIsKpiView] = useState(false);
   const [editingKpiId, setEditingKpiId] = useState<string | null>(null);
   const [editKpiTitle, setEditKpiTitle] = useState('');
@@ -863,7 +894,7 @@ function App() {
   const [isEditingMasterTemplate, setIsEditingMasterTemplate] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'menu' | 'rewards'>('menu');
 
-  const lastSyncStr = useRef({ cards: '', templates: '', rewardImageUrls: '', archivedCycles: '', masterCardTemplate: '', monthlyKpisByMonth: '', monthlyMetaByMonth: '' });
+  const lastSyncStr = useRef({ cards: '', templates: '', rewardImageUrls: '', archivedCycles: '', masterCardTemplate: '', monthlyKpisByMonth: '', monthlyMetaByMonth: '', scheduledDays: '' });
   const [isFirebaseLoaded, setIsFirebaseLoaded] = useState(false);
   const isFirestoreLoadedRef = useRef({
     cards: false,
@@ -871,6 +902,7 @@ function App() {
     masterCardTemplate: false,
     monthlyKpisByMonth: false,
     monthlyMetaByMonth: false,
+    scheduledDays: false,
     archivedCycles: false
   });
   const cardsDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -882,6 +914,33 @@ function App() {
   const metaDebounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestMetaByMonthRef = useRef<Record<string, MonthlyMeta>>(monthlyMetaByMonth);
   latestMetaByMonthRef.current = monthlyMetaByMonth;
+
+  // Direct Firestore Sync functions for scheduledDays
+  const performScheduledDaysSync = async (scheduledToSync: Record<string, ScheduledDay>) => {
+    if (!db || !isFirestoreLoadedRef.current.scheduledDays) return;
+    const cleanMap = cleanScheduledDaysMap(scheduledToSync);
+    const currentStr = JSON.stringify(cleanMap);
+    if (currentStr === lastSyncStr.current.scheduledDays) return;
+    try {
+      const cleanPayload = JSON.parse(currentStr);
+      await updateDoc(doc(db!, 'appData', 'sharedState'), { scheduledDays: cleanPayload }).catch(async (e) => {
+        if (e.code === 'not-found') {
+          await setDoc(doc(db!, 'appData', 'sharedState'), { scheduledDays: cleanPayload });
+        } else {
+          throw e;
+        }
+      });
+      lastSyncStr.current.scheduledDays = currentStr;
+    } catch (err) {
+      console.error("Firestore sync error for scheduledDays:", err);
+    }
+  };
+
+  const saveScheduledDaysNow = (updatedScheduled: Record<string, ScheduledDay>) => {
+    const cleanMap = cleanScheduledDaysMap(updatedScheduled);
+    localStorage.setItem('scheduledDays', JSON.stringify(cleanMap));
+    performScheduledDaysSync(cleanMap);
+  };
 
   // Direct Firestore Sync functions for monthlyMetaByMonth
   const performMetaSync = async (metaMapToSync: Record<string, MonthlyMeta>) => {
@@ -1109,12 +1168,14 @@ function App() {
             return merged;
           });
 
-          // activeDate が cards に存在しない場合、今日または最新の日付に安全にフォールバック
+          // activeDate が cards にも scheduledDays にも存在しない場合、今日または最新の日付に安全にフォールバック
           setActiveDate(prevActiveDate => {
+            const sched = data.scheduledDays && typeof data.scheduledDays === 'object' ? data.scheduledDays : {};
+            const today = getTodayDate();
+            if (sched[prevActiveDate] || data.cards[prevActiveDate]) return prevActiveDate;
+            if (sched[today]) return today;
             const dateKeys = Object.keys(data.cards).sort();
             if (dateKeys.length === 0) return prevActiveDate;
-            if (data.cards[prevActiveDate]) return prevActiveDate;
-            const today = getTodayDate();
             if (data.cards[today]) return today;
             return dateKeys[dateKeys.length - 1];
           });
@@ -1202,6 +1263,21 @@ function App() {
             lastSyncStr.current.monthlyMetaByMonth = '{}';
           }
           isFirestoreLoadedRef.current.monthlyMetaByMonth = true;
+        }
+
+        // 8. SCHEDULED DAYS 同期 (月次シフト予定 & サイクルブロック)
+        if (data.scheduledDays && typeof data.scheduledDays === 'object' && !Array.isArray(data.scheduledDays)) {
+          const cleanSched = cleanScheduledDaysMap(data.scheduledDays);
+          const schedStr = JSON.stringify(cleanSched);
+          localStorage.setItem('scheduledDays', schedStr);
+          lastSyncStr.current.scheduledDays = schedStr;
+          isFirestoreLoadedRef.current.scheduledDays = true;
+          setScheduledDays(cleanSched);
+        } else {
+          if (!lastSyncStr.current.scheduledDays) {
+            lastSyncStr.current.scheduledDays = '{}';
+          }
+          isFirestoreLoadedRef.current.scheduledDays = true;
         }
       }
       setIsFirebaseLoaded(true);
@@ -1304,15 +1380,116 @@ function App() {
   const [isArchiveView, setIsArchiveView] = useState(false);
   const [selectedArchiveYear, setSelectedArchiveYear] = useState<number>(() => new Date().getFullYear());
   const [viewingArchivedCycle, setViewingArchivedCycle] = useState<{ cycleData: Record<string, any>, activeDate: string } | null>(null);
+  const skipLazyDateRef = useRef<string | null>(null);
+
+  // 指定シフトの最新テンプレート（無ければマスターテンプレート）からクリーンなタスク構成を生成
+  const buildCleanCategoriesForShift = (shift: string): Category[] => {
+    const normalizedShift = formatShift(shift);
+    const legacyShiftKey =
+      normalizedShift === 'D' ? '日勤'
+      : normalizedShift === 'S' ? '遅番'
+      : normalizedShift === 'N' ? '夜勤'
+      : normalizedShift === '/' ? '夜勤明け'
+      : normalizedShift === 'H' ? '休日'
+      : '';
+    const rawTemplate = (templates[normalizedShift] && templates[normalizedShift].length > 0)
+      ? templates[normalizedShift]
+      : (legacyShiftKey && templates[legacyShiftKey] && templates[legacyShiftKey].length > 0)
+        ? templates[legacyShiftKey]
+        : masterCardTemplate;
+    const template = (rawTemplate && rawTemplate.length > 0) ? rawTemplate : defaultCategories;
+    return sanitizeCategories(template).map(c => ({
+      ...c,
+      items: c.items.map(t => ({
+        ...t,
+        isDone: false,
+        isSkipped: false,
+        accumulatedMinutes: undefined,
+        timerActiveStart: undefined
+      }))
+    }));
+  };
+
+  // Phase 2: アクティブサイクルの自動決定（TODAY が scheduledDays に存在すればその blockId を自動表示）
+  const todayDateStr = getTodayDate();
+  const orderedScheduleBlocks = useMemo(
+    () => getOrderedScheduleBlocks(scheduledDays),
+    [scheduledDays]
+  );
+  const todayScheduledDay = scheduledDays[todayDateStr] || null;
+
+  const activeScheduleBlockId = useMemo(() => {
+    if (selectedCycleBlockId && getBlockDatesByBlockId(scheduledDays, selectedCycleBlockId).length > 0) {
+      return selectedCycleBlockId;
+    }
+    if (todayScheduledDay) {
+      return todayScheduledDay.blockId;
+    }
+    return null;
+  }, [selectedCycleBlockId, scheduledDays, todayScheduledDay]);
+
+  const activeScheduledBlockDates = useMemo(
+    () => (activeScheduleBlockId ? getBlockDatesByBlockId(scheduledDays, activeScheduleBlockId) : []),
+    [scheduledDays, activeScheduleBlockId]
+  );
+
+  const isScheduledCycleMode =
+    !viewingArchivedCycle && !isEditingMasterTemplate && activeScheduleBlockId !== null && activeScheduledBlockDates.length > 0;
+
+  // スケジュールサイクル表示時、activeDate が現在ブロック外なら TODAY または先頭日へ自動選択
+  useEffect(() => {
+    if (!isScheduledCycleMode) return;
+    if (!activeScheduledBlockDates.includes(activeDate)) {
+      const nextDate = activeScheduledBlockDates.includes(todayDateStr)
+        ? todayDateStr
+        : activeScheduledBlockDates[0];
+      if (nextDate && nextDate !== activeDate) {
+        setActiveDate(nextDate);
+      }
+    }
+  }, [isScheduledCycleMode, activeScheduledBlockDates, activeDate, todayDateStr]);
+
+  // Phase 2: 遅延カード生成（Lazy Instantiation）
+  // CARD画面で開かれた日付が scheduledDays に存在し、かつ cards[date] が未存在のときだけ最新テンプレートから実体生成
+  useEffect(() => {
+    if (!isFirebaseLoaded) return;
+    if (viewingArchivedCycle || isEditingMasterTemplate || isKpiView || isArchiveView) return;
+    const sched = scheduledDays[activeDate];
+    if (!sched) return;
+    if (skipLazyDateRef.current === activeDate) {
+      skipLazyDateRef.current = null;
+      return;
+    }
+    if (latestCardsRef.current[activeDate]) return;
+
+    const cleanCategories = buildCleanCategoriesForShift(sched.shift);
+    setCards(prev => {
+      if (prev[activeDate]) return prev;
+      const next = {
+        ...prev,
+        [activeDate]: {
+          categories: cleanCategories,
+          currentShift: sched.shift,
+          signature: null,
+          rewardImage: null,
+          basicData: {}
+        }
+      };
+      saveCardsNow(next);
+      return next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDate, isFirebaseLoaded, viewingArchivedCycle, isEditingMasterTemplate, isKpiView, isArchiveView, scheduledDays]);
 
   const displayCards = viewingArchivedCycle ? viewingArchivedCycle.cycleData : cards;
   const currentActiveDate = viewingArchivedCycle ? viewingArchivedCycle.activeDate : activeDate;
 
   // Derived state for the active tab or master template
   const fallbackCategories = (masterCardTemplate && masterCardTemplate.length > 0) ? masterCardTemplate : defaultCategories;
+  const scheduledShiftFallback = scheduledDays[currentActiveDate]?.shift || 'D';
   const activeCard = displayCards[currentActiveDate] || {
     categories: fallbackCategories,
-    currentShift: 'D',
+    currentShift: scheduledShiftFallback,
     signature: null,
     rewardImage: null,
     dayRating: 0,
@@ -1999,30 +2176,42 @@ function App() {
   };
 
   const handleArchiveCycle = async () => {
-    if (Object.keys(cards).length === 0) {
-      alert("アーカイブ対象のカードがありません。");
+    const manualCardsToArchive: Record<string, any> = {};
+    const remainingScheduledCards: Record<string, any> = {};
+
+    Object.entries(cards).forEach(([dateKey, card]) => {
+      if (scheduledDays[dateKey]) {
+        remainingScheduledCards[dateKey] = card;
+      } else {
+        manualCardsToArchive[dateKey] = card;
+      }
+    });
+
+    if (Object.keys(manualCardsToArchive).length === 0) {
+      alert("アーカイブ対象の手動カードがありません。");
       return;
     }
 
-    if (window.confirm("現在のサイクルを終了し、過去ログにアーカイブしますか？")) {
+    if (window.confirm("手動発行サイクルを終了し、過去ログにアーカイブしますか？")) {
       const cycleId = `cycle-${Date.now()}`;
       const newCycle = {
         cycleId,
         timestamp: Date.now(),
-        cards: { ...cards }
+        cards: manualCardsToArchive
       };
       const updatedCycles = [...archivedCycles, newCycle];
 
-      // Firestore への先行アトミック保存（アーカイブ保存とカードクリアを同時実行）
+      // Firestore への先行アトミック保存（アーカイブ保存と手動カードクリアを同時実行）
       if (isFirebaseLoaded && db) {
         try {
           const cleanCycles = JSON.parse(JSON.stringify(updatedCycles));
+          const cleanRemaining = JSON.parse(JSON.stringify(remainingScheduledCards));
           await setDoc(doc(db, 'appData', 'sharedState'), { 
             archivedCycles: cleanCycles,
-            cards: {}
+            cards: cleanRemaining
           }, { merge: true });
           lastSyncStr.current.archivedCycles = JSON.stringify(cleanCycles);
-          lastSyncStr.current.cards = JSON.stringify({});
+          lastSyncStr.current.cards = JSON.stringify(cleanRemaining);
         } catch (err: any) {
           console.error("Archive sync error:", err);
           alert("アーカイブの保存中にエラーが発生しました: " + (err?.message || String(err)) + "\n現在のカードは保護されています。");
@@ -2031,17 +2220,155 @@ function App() {
       }
       
       setArchivedCycles(updatedCycles);
-      setCards({});
+      setCards(remainingScheduledCards);
+      localStorage.setItem('cards', JSON.stringify(remainingScheduledCards));
       const today = getTodayDate();
       setSelectedIssueDate(today);
       setActiveDate(today);
       setIsArchiveView(false);
       setIsArchiveListOpen(false);
-      setIsShiftModalOpen(true);
+      if (!scheduledDays[today]) {
+        setIsShiftModalOpen(true);
+      }
+    }
+  };
+
+  // Phase 2: SHIFT PLANNER ハンドラ
+  const handleOpenShiftPlanner = (initialMonth?: string) => {
+    setShiftPlannerInitialMonth(initialMonth || getCurrentYearMonth());
+    setIsShiftPlannerOpen(true);
+  };
+
+  const handleSaveShiftPlanner = (
+    targetYearMonth: string,
+    updatedMonthDays: ScheduledDay[],
+    syncExistingCardShifts: boolean
+  ) => {
+    // 対象月の古い予定を差し替え（他月の予定はそのまま保持）
+    const nextScheduled: Record<string, ScheduledDay> = {};
+    Object.entries(scheduledDays).forEach(([dateKey, sched]) => {
+      if (!dateKey.startsWith(targetYearMonth)) {
+        nextScheduled[dateKey] = sched;
+      }
+    });
+    updatedMonthDays.forEach((d) => {
+      nextScheduled[d.date] = d;
+    });
+
+    setScheduledDays(nextScheduled);
+    saveScheduledDaysNow(nextScheduled);
+
+    if (syncExistingCardShifts) {
+      setCards(prev => {
+        let changed = false;
+        const nextCards = { ...prev };
+        updatedMonthDays.forEach((d) => {
+          if (nextCards[d.date] && nextCards[d.date].currentShift !== d.shift) {
+            nextCards[d.date] = {
+              ...nextCards[d.date],
+              currentShift: d.shift
+            };
+            changed = true;
+          }
+        });
+        if (changed) {
+          saveCardsNow(nextCards);
+          return nextCards;
+        }
+        return prev;
+      });
+    }
+  };
+
+  // Phase 2: 急なシフト変更モーダル ハンドラ
+  const handleOpenChangeShiftModal = () => {
+    if (viewingArchivedCycle || isEditingMasterTemplate) return;
+    const normalized = normalizeShiftType(currentShift) || 'D';
+    setChangeShiftDraft(normalized);
+    setChangeShiftRebuildTasks(false);
+    setIsChangeShiftModalOpen(true);
+  };
+
+  const handleConfirmChangeShift = () => {
+    if (viewingArchivedCycle || isEditingMasterTemplate) return;
+    const targetDate = currentActiveDate;
+    const nextShift = changeShiftDraft;
+
+    // 1. cards[targetDate] を更新
+    setCards(prev => {
+      const existing = prev[targetDate] || {
+        categories: buildCleanCategoriesForShift(nextShift),
+        currentShift: nextShift,
+        signature: null,
+        rewardImage: null,
+        basicData: {}
+      };
+      const updatedCard = changeShiftRebuildTasks
+        ? {
+            ...existing,
+            currentShift: nextShift,
+            categories: buildCleanCategoriesForShift(nextShift),
+            signature: null
+          }
+        : {
+            ...existing,
+            currentShift: nextShift
+          };
+      const nextCards = {
+        ...prev,
+        [targetDate]: updatedCard
+      };
+      saveCardsNow(nextCards);
+      return nextCards;
+    });
+
+    // 2. scheduledDays[targetDate] が存在すれば同時にシフト更新
+    if (scheduledDays[targetDate] && scheduledDays[targetDate].shift !== nextShift) {
+      const nextScheduled: Record<string, ScheduledDay> = {
+        ...scheduledDays,
+        [targetDate]: {
+          ...scheduledDays[targetDate],
+          shift: nextShift
+        }
+      };
+      setScheduledDays(nextScheduled);
+      saveScheduledDaysNow(nextScheduled);
+    }
+
+    setIsChangeShiftModalOpen(false);
+  };
+
+  // Phase 2: サイクル切替＆日付ジャンプ
+  const handleSelectScheduleBlock = (blockId: string | null, targetDate?: string) => {
+    setSelectedCycleBlockId(blockId);
+    if (targetDate) {
+      setActiveDate(targetDate);
+    } else if (blockId) {
+      const dates = getBlockDatesByBlockId(scheduledDays, blockId);
+      if (dates.length > 0) {
+        const today = getTodayDate();
+        setActiveDate(dates.includes(today) ? today : dates[0]);
+      }
+    } else {
+      const today = getTodayDate();
+      if (cards[today]) {
+        setActiveDate(today);
+      } else {
+        const sortedCardDates = Object.keys(cards).sort();
+        if (sortedCardDates.length > 0) {
+          setActiveDate(sortedCardDates[sortedCardDates.length - 1]);
+        }
+      }
     }
   };
 
   const handleNavCard = () => {
+    const isAlreadyOnCard =
+      !isKpiView && !isArchiveView && !isArchiveListOpen && !isSettingsModalOpen && !viewingArchivedCycle && !isEditingMasterTemplate;
+    if (isAlreadyOnCard && todayScheduledDay) {
+      setSelectedCycleBlockId(null);
+      setActiveDate(todayDateStr);
+    }
     setIsKpiView(false);
     setIsArchiveView(false);
     setIsArchiveListOpen(false);
@@ -2342,11 +2669,12 @@ function App() {
   const handleTabTouchStart = (dateStr: string) => {
     tabPressTimer.current = setTimeout(() => {
       if (window.confirm(`${formatDateLabel(dateStr)} のカードを削除しますか？`)) {
+        skipLazyDateRef.current = dateStr;
         setCards(prev => {
           const newCards = { ...prev };
           delete newCards[dateStr];
           
-          if (activeDate === dateStr) {
+          if (activeDate === dateStr && !scheduledDays[dateStr]) {
              const remainingDates = Object.keys(newCards).sort();
              if (remainingDates.length > 0) {
                const today = getTodayDate();
@@ -2373,7 +2701,7 @@ function App() {
 
   const renderArchiveView = () => {
     const currentYear = new Date().getFullYear();
-    const availableYears = extractAvailableArchiveYears(archivedCycles, currentYear);
+    const availableYears = extractAvailableArchiveYears(archivedCycles, currentYear, scheduledDays, cards);
     const activeYear = availableYears.includes(selectedArchiveYear) ? selectedArchiveYear : currentYear;
     const activeYearIdx = availableYears.indexOf(activeYear);
     const prevAvailableYear = activeYearIdx > 0 ? availableYears[activeYearIdx - 1] : null;
@@ -2384,12 +2712,15 @@ function App() {
     const isViewingCurrentYear = activeYear === currentYear;
     const isViewingPastYear = activeYear < currentYear;
 
-    const monthGroups = groupArchivedCyclesByYear(archivedCycles, activeYear);
+    const monthGroups = buildArchiveOverviewByYear(archivedCycles, scheduledDays, cards, activeYear);
+
+    // scheduledDays に属さない手動カードが存在するときだけ、控えめな手動アーカイブサブアクションを表示
+    const unscheduledManualDates = Object.keys(cards).filter(d => !scheduledDays[d]);
 
     // 選択中の年にデータがない場合、データが存在する直近の前年を探す
     const prevYearWithData = monthGroups.length === 0
       ? availableYears
-          .filter(y => y < activeYear && groupArchivedCyclesByYear(archivedCycles, y).length > 0)
+          .filter(y => y < activeYear && buildArchiveOverviewByYear(archivedCycles, scheduledDays, cards, y).length > 0)
           .pop() ?? null
       : null;
 
@@ -2418,6 +2749,10 @@ function App() {
       return 'heat-4';
     };
 
+    const plannerDefaultMonth = isViewingCurrentYear
+      ? getCurrentYearMonth()
+      : `${activeYear}-01`;
+
     return (
       <div className="archive-view-container">
         {/* Industrial Header */}
@@ -2433,14 +2768,26 @@ function App() {
         </div>
         <hr className="header-divider" />
 
-        {!viewingArchivedCycle && Object.keys(cards).length > 0 && (
-          <div style={{ marginBottom: '1rem', marginTop: '0.25rem' }}>
-            <button 
-              className="action-btn-archive-cycle"
-              onClick={handleArchiveCycle}
+        {/* Phase 2 メインアクション: SHIFT PLANNER */}
+        {!viewingArchivedCycle && (
+          <div className="archive-actions-stack">
+            <button
+              type="button"
+              className="action-btn-shift-planner"
+              onClick={() => handleOpenShiftPlanner(plannerDefaultMonth)}
             >
-              <span>📁</span> 前サイクルをアーカイブして新カード発行
+              <span>📅</span> シフト予定を登録・編集（SHIFT PLANNER）
             </button>
+
+            {unscheduledManualDates.length > 0 && (
+              <button
+                type="button"
+                className="action-btn-archive-sub"
+                onClick={handleArchiveCycle}
+              >
+                <span>📁</span> 手動発行サイクル（{unscheduledManualDates.length}日）をアーカイブする
+              </button>
+            )}
           </div>
         )}
 
@@ -2491,19 +2838,28 @@ function App() {
           {monthGroups.length === 0 ? (
             <div className="archive-empty-state">
               <p className="archive-empty-title">
-                {archivedCycles.length === 0
+                {archivedCycles.length === 0 && Object.keys(scheduledDays).length === 0
                   ? 'アーカイブされたサイクルはありません。'
-                  : `${activeYear}年のアーカイブはまだありません。`}
+                  : `${activeYear}年のアーカイブ・予定はまだありません。`}
               </p>
-              {prevYearWithData !== null && (
+              <div className="archive-empty-actions">
                 <button
                   type="button"
-                  className="archive-empty-prev-year-btn"
-                  onClick={() => handleChangeArchiveYear(prevYearWithData)}
+                  className="archive-empty-planner-btn"
+                  onClick={() => handleOpenShiftPlanner(plannerDefaultMonth)}
                 >
-                  ◀ {prevYearWithData}年の記録を見る
+                  📅 {activeYear}年のシフト予定を登録
                 </button>
-              )}
+                {prevYearWithData !== null && (
+                  <button
+                    type="button"
+                    className="archive-empty-prev-year-btn"
+                    onClick={() => handleChangeArchiveYear(prevYearWithData)}
+                  >
+                    ◀ {prevYearWithData}年の記録を見る
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             monthGroups.map((monthGroup, mIdx) => {
@@ -2519,12 +2875,14 @@ function App() {
                     <span className="archive-month-year">{monthGroup.year}年</span> {monthGroup.month}月
                   </div>
                   {monthGroup.rows.map((row) => (
-                    <div key={`${monthGroup.yearMonth}-${row.cycleId}`} className="archive-shift-group">
+                    <div key={row.rowKey} className="archive-shift-group">
                       <div className="archive-cards-row">
-                        {row.entries.map(({ dateKey, parsed, card: c }) => {
-                          const dayNum = parsed.day;
-                          const shiftClass = getShiftClass(c?.currentShift || '');
-                          const heatClass = getHeatClass(c);
+                        {row.tiles.map((tile) => {
+                          const c = tile.card;
+                          const dayNum = tile.parsed.day;
+                          const shiftClass = getShiftClass(tile.shift || '');
+                          const heatClass = tile.isPlanned ? 'is-planned' : getHeatClass(c);
+                          const isTodayTile = tile.parsed.normalizedDate === todayDateStr;
                           const rating = Number(c?.dayRating) || 0;
                           const hasNotes = Boolean(
                             c?.newThings?.trim() || 
@@ -2535,17 +2893,38 @@ function App() {
 
                           return (
                             <div 
-                              key={dateKey} 
-                              className={`archive-card-box ${shiftClass} ${heatClass}`}
+                              key={tile.dateKey} 
+                              className={`archive-card-box ${shiftClass} ${heatClass} ${isTodayTile ? 'is-today' : ''}`}
+                              title={
+                                tile.isPlanned
+                                  ? `${tile.dateKey} [${tile.shift}] 予定（タップしてCARDを開く）`
+                                  : tile.source === 'archived'
+                                    ? `${tile.dateKey} [${tile.shift}] アーカイブ閲覧`
+                                    : `${tile.dateKey} [${tile.shift}] CARDを開く`
+                              }
                               onClick={() => {
-                                setIsKpiView(false);
-                                setIsArchiveView(false);
-                                setViewingArchivedCycle({ cycleData: row.cycle.cards, activeDate: dateKey });
-                                setIsArchiveListOpen(false);
-                                setIsEditMode(false); // Force execution mode UI for read-only
+                                if (tile.source === 'archived' && tile.archivedCycle) {
+                                  setIsKpiView(false);
+                                  setIsArchiveView(false);
+                                  setViewingArchivedCycle({ cycleData: tile.archivedCycle.cards, activeDate: tile.dateKey });
+                                  setIsArchiveListOpen(false);
+                                  setIsEditMode(false); // Force execution mode UI for read-only
+                                } else if (tile.source === 'scheduled') {
+                                  setIsKpiView(false);
+                                  setIsArchiveView(false);
+                                  setViewingArchivedCycle(null);
+                                  setIsArchiveListOpen(false);
+                                  handleSelectScheduleBlock(tile.blockId || null, tile.dateKey);
+                                } else {
+                                  setIsKpiView(false);
+                                  setIsArchiveView(false);
+                                  setViewingArchivedCycle(null);
+                                  setIsArchiveListOpen(false);
+                                  handleSelectScheduleBlock(null, tile.dateKey);
+                                }
                               }}
                             >
-                              {rating > 0 && (
+                              {rating > 0 && !tile.isPlanned && (
                                 <div className="archive-card-stars" title={`the day度: ${rating}`}>
                                   {Array.from({ length: Math.min(rating, 5) }).map((_, i) => (
                                     <span key={i} className="archive-card-star">★</span>
@@ -2555,7 +2934,7 @@ function App() {
 
                               <div className="archive-card-date">{dayNum}</div>
 
-                              {hasNotes && (
+                              {hasNotes && !tile.isPlanned && (
                                 <div className="archive-card-pencil" title="メモあり">
                                   <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                                     <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />
@@ -3528,63 +3907,159 @@ function App() {
           }}>一覧に戻る</button>
         </div>
       )}
-      {!isEditingMasterTemplate && (
-        <div className="date-tabs">
-          {Object.keys(displayCards).sort().map(dateStr => (
-            <button 
-              key={dateStr} 
-              className={`date-tab ${dateStr === currentActiveDate ? 'active' : ''}`}
-              onClick={() => {
-                if (viewingArchivedCycle) {
-                  setViewingArchivedCycle({ ...viewingArchivedCycle, activeDate: dateStr });
-                } else {
-                  setActiveDate(dateStr);
-                }
-              }}
-              onTouchStart={() => {
-                if (!viewingArchivedCycle) handleTabTouchStart(dateStr);
-              }}
-              onTouchEnd={handleTabTouchEnd}
-              onTouchMove={handleTabTouchEnd}
-              onMouseDown={() => {
-                if (!viewingArchivedCycle) handleTabTouchStart(dateStr);
-              }}
-              onMouseUp={handleTabTouchEnd}
-              onMouseLeave={handleTabTouchEnd}
-              onContextMenu={e => {
-                e.preventDefault();
-                if (!viewingArchivedCycle) handleTabTouchStart(dateStr);
-              }}
-              style={{ userSelect: 'none', WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
-              title="長押しまたは右クリックでカードを削除"
-            >
-              {formatDateLabel(dateStr)}
-            </button>
-          ))}
+      {!isEditingMasterTemplate && (() => {
+        const tabDates = viewingArchivedCycle
+          ? Object.keys(viewingArchivedCycle.cycleData).sort()
+          : isScheduledCycleMode
+            ? activeScheduledBlockDates
+            : Object.keys(displayCards).sort();
 
-          {!viewingArchivedCycle && (
-            <button 
-              type="button"
-              className="date-tab-add-btn"
-              onClick={() => {
-                const sortedDates = Object.keys(cards).sort();
-                if (sortedDates.length > 0) {
-                  const latest = sortedDates[sortedDates.length - 1];
-                  setSelectedIssueDate(getNextDateString(latest, getTodayDate()));
-                } else {
-                  setSelectedIssueDate(getTodayDate());
-                }
-                openShiftModal();
-              }}
-              title="新しいCARDを発行"
-            >
-              +
-            </button>
-          )}
-        </div>
-      )}
+        const activeBlockIdx = isScheduledCycleMode
+          ? orderedScheduleBlocks.findIndex(b => b.blockId === activeScheduleBlockId)
+          : -1;
+        const prevScheduleBlock = activeBlockIdx > 0 ? orderedScheduleBlocks[activeBlockIdx - 1] : null;
+        const nextScheduleBlock =
+          activeBlockIdx >= 0 && activeBlockIdx < orderedScheduleBlocks.length - 1
+            ? orderedScheduleBlocks[activeBlockIdx + 1]
+            : null;
+        const isViewingOtherCycle = Boolean(
+          isScheduledCycleMode &&
+          todayScheduledDay &&
+          activeScheduleBlockId !== todayScheduledDay.blockId
+        );
+        const blockRangeLabel =
+          tabDates.length > 0
+            ? `${tabDates[0].slice(5).replace('-', '/')} - ${tabDates[tabDates.length - 1].slice(5).replace('-', '/')}`
+            : '';
 
-      {!isEditingMasterTemplate && !viewingArchivedCycle && Object.keys(displayCards).length === 0 ? (
+        return (
+          <>
+            {/* Phase 2: スケジュールサイクル前後ナビゲーション */}
+            {isScheduledCycleMode && (
+              <div className={`cycle-nav-bar ${isViewingOtherCycle ? 'is-other-cycle' : ''}`}>
+                <button
+                  type="button"
+                  className="cycle-nav-btn"
+                  disabled={!prevScheduleBlock}
+                  onClick={() => prevScheduleBlock && handleSelectScheduleBlock(prevScheduleBlock.blockId)}
+                  title="前のサイクルへ"
+                  aria-label="前のサイクルへ"
+                >
+                  ◀
+                </button>
+                <div className="cycle-nav-center">
+                  <span className="cycle-nav-range">{blockRangeLabel}</span>
+                  {isViewingOtherCycle && todayScheduledDay && (
+                    <button
+                      type="button"
+                      className="cycle-nav-today-btn"
+                      onClick={() => handleSelectScheduleBlock(null, todayDateStr)}
+                    >
+                      TODAYへ
+                    </button>
+                  )}
+                  {!todayScheduledDay && (
+                    <button
+                      type="button"
+                      className="cycle-nav-today-btn"
+                      onClick={() => handleSelectScheduleBlock(null)}
+                    >
+                      通常表示へ
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="cycle-nav-btn"
+                  disabled={!nextScheduleBlock}
+                  onClick={() => nextScheduleBlock && handleSelectScheduleBlock(nextScheduleBlock.blockId)}
+                  title="次のサイクルへ"
+                  aria-label="次のサイクルへ"
+                >
+                  ▶
+                </button>
+              </div>
+            )}
+
+            {/* Phase 2: 未登録時のフェイルセーフ導線 */}
+            {!viewingArchivedCycle && !todayScheduledDay && !isScheduledCycleMode && (
+              <div className="unscheduled-planner-hint-bar">
+                <button
+                  type="button"
+                  className="unscheduled-planner-hint-link"
+                  onClick={() => handleOpenShiftPlanner(getCurrentYearMonth())}
+                >
+                  📅 今月のシフト予定をまとめて登録する →
+                </button>
+              </div>
+            )}
+
+            <div className="date-tabs">
+              {tabDates.map(dateStr => {
+                const isUninstantiated = isScheduledCycleMode && !cards[dateStr];
+                return (
+                  <button 
+                    key={dateStr} 
+                    className={`date-tab ${dateStr === currentActiveDate ? 'active' : ''} ${isUninstantiated ? 'is-uninstantiated' : ''}`}
+                    onClick={() => {
+                      if (viewingArchivedCycle) {
+                        setViewingArchivedCycle({ ...viewingArchivedCycle, activeDate: dateStr });
+                      } else {
+                        setActiveDate(dateStr);
+                      }
+                    }}
+                    onTouchStart={() => {
+                      if (!viewingArchivedCycle && cards[dateStr]) handleTabTouchStart(dateStr);
+                    }}
+                    onTouchEnd={handleTabTouchEnd}
+                    onTouchMove={handleTabTouchEnd}
+                    onMouseDown={() => {
+                      if (!viewingArchivedCycle && cards[dateStr]) handleTabTouchStart(dateStr);
+                    }}
+                    onMouseUp={handleTabTouchEnd}
+                    onMouseLeave={handleTabTouchEnd}
+                    onContextMenu={e => {
+                      e.preventDefault();
+                      if (!viewingArchivedCycle && cards[dateStr]) handleTabTouchStart(dateStr);
+                    }}
+                    style={{ userSelect: 'none', WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
+                    title={
+                      isUninstantiated
+                        ? 'タップしてこの日のカードを開く（自動生成）'
+                        : '長押しまたは右クリックでカードを削除'
+                    }
+                  >
+                    <span>{formatDateLabel(dateStr)}</span>
+                    {isUninstantiated && <span className="date-tab-planned-dot" aria-hidden="true">·</span>}
+                  </button>
+                );
+              })}
+
+              {!viewingArchivedCycle && !isScheduledCycleMode && (
+                <button 
+                  type="button"
+                  className="date-tab-add-btn"
+                  onClick={() => {
+                    const sortedDates = Object.keys(cards).sort();
+                    if (sortedDates.length > 0) {
+                      const latest = sortedDates[sortedDates.length - 1];
+                      setSelectedIssueDate(getNextDateString(latest, getTodayDate()));
+                    } else {
+                      setSelectedIssueDate(getTodayDate());
+                    }
+                    openShiftModal();
+                  }}
+                  title="新しいCARDを発行"
+                >
+                  +
+                </button>
+              )}
+            </div>
+          </>
+        );
+      })()}
+
+      {!isEditingMasterTemplate && !viewingArchivedCycle && !isScheduledCycleMode && Object.keys(displayCards).length === 0 ? (
         <div className="empty-cards-container">
           <div className="empty-cards-box">
             <div className="empty-cards-icon">📋</div>
@@ -3603,6 +4078,13 @@ function App() {
                 }}
               >
                 ＋ 新しいCARDを発行
+              </button>
+              <button
+                type="button"
+                className="empty-cards-restore-btn"
+                onClick={() => handleOpenShiftPlanner(getCurrentYearMonth())}
+              >
+                📅 今月のシフト予定をまとめて登録
               </button>
               {archivedCycles.length > 0 && (
                 <button 
@@ -3640,8 +4122,20 @@ function App() {
           <div className="issue-date">
             {isEditingMasterTemplate ? (
               <span className="master-badge">TEMPLATE [MASTER]</span>
-            ) : (
+            ) : viewingArchivedCycle ? (
               <>Issue date: {currentActiveDate} <span className="shift-badge">[{formatShift(currentShift)}]</span></>
+            ) : (
+              <>
+                Issue date: {currentActiveDate}{' '}
+                <button
+                  type="button"
+                  className="shift-badge shift-badge-btn"
+                  onClick={handleOpenChangeShiftModal}
+                  title="タップしてシフトを変更"
+                >
+                  [{formatShift(currentShift)}]
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -4530,6 +5024,91 @@ function App() {
           </div>
         );
       })()}
+
+      {/* Phase 2: SHIFT PLANNER モーダル */}
+      {isShiftPlannerOpen && (
+        <ShiftPlannerModal
+          initialYearMonth={shiftPlannerInitialMonth}
+          scheduledDays={scheduledDays}
+          existingCards={cards}
+          onSave={handleSaveShiftPlanner}
+          onClose={() => setIsShiftPlannerOpen(false)}
+        />
+      )}
+
+      {/* Phase 2: 急なシフト変更モーダル */}
+      {isChangeShiftModalOpen && (
+        <div className="modal-overlay" onClick={() => setIsChangeShiftModalOpen(false)}>
+          <div className="modal-content change-shift-modal" onClick={e => e.stopPropagation()}>
+            <h3 className="modal-title">シフトを変更</h3>
+            <p className="modal-subtitle">
+              {currentActiveDate}（現在: [{formatShift(currentShift)}]）
+            </p>
+
+            <div className="shift-buttons change-shift-buttons">
+              {VALID_SHIFTS.map(shift => {
+                const btnClass = shift === '/' ? 'slash' : shift;
+                const isSelected = changeShiftDraft === shift;
+                return (
+                  <button
+                    key={shift}
+                    type="button"
+                    className={`shift-btn shift-btn-${btnClass} ${isSelected ? 'is-selected' : ''}`}
+                    onClick={() => setChangeShiftDraft(shift)}
+                  >
+                    {shift}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="change-shift-mode-box">
+              <label className={`change-shift-mode-option ${!changeShiftRebuildTasks ? 'is-active' : ''}`}>
+                <input
+                  type="radio"
+                  name="changeShiftMode"
+                  checked={!changeShiftRebuildTasks}
+                  onChange={() => setChangeShiftRebuildTasks(false)}
+                />
+                <div className="change-shift-mode-text">
+                  <div className="change-shift-mode-title">シフト表記のみ変更（推奨）</div>
+                  <div className="change-shift-mode-desc">現在のチェック状態・タイマー記録をそのまま維持します</div>
+                </div>
+              </label>
+
+              <label className={`change-shift-mode-option ${changeShiftRebuildTasks ? 'is-active' : ''}`}>
+                <input
+                  type="radio"
+                  name="changeShiftMode"
+                  checked={changeShiftRebuildTasks}
+                  onChange={() => setChangeShiftRebuildTasks(true)}
+                />
+                <div className="change-shift-mode-text">
+                  <div className="change-shift-mode-title">新シフトのテンプレートでタスクを再構築</div>
+                  <div className="change-shift-mode-desc">選択したシフトのテンプレートを読み込みます（チェック記録はリセット）</div>
+                </div>
+              </label>
+            </div>
+
+            <div className="change-shift-footer">
+              <button
+                type="button"
+                className="cancel-btn"
+                onClick={() => setIsChangeShiftModalOpen(false)}
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                className="done-btn change-shift-apply-btn"
+                onClick={handleConfirmChangeShift}
+              >
+                変更を反映
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Fixed Bottom Navigation */}
       <nav className="bottom-nav">
